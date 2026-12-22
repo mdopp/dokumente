@@ -156,6 +156,38 @@ In the status, beside what was there:
 - `warten`: the queue, `[{"stapel", "person", "fuer", "quelle", "seiten"?,
   "datei"?, "seit"}]`, first in line first.
 
+**How a stack is split, chosen at the start, and put right afterwards.** The
+order `start` may carry `"wie": "eins"` (the whole stack is one document, with
+`"titel"`, else the model only names it; separator sheets are dropped, not
+cut at) — missing or `""`: the box splits it. The status says `"kann": ["wie"]`.
+Homes posts to the listener, `POST /stapel` with the Haushalt bearer
+(`HAUSHALT_TOKEN`, the key Dokumente holds to Homes, used the other way):
+`{"person", "aktion", "titel"?, "nummer"?, "zitat"?}`; the answer is
+`{"ok", "text", …}`, the text German for the person.
+
+| `aktion` | |
+|---|---|
+| `letzter` | the person's last stack that filed something: when, pages, documents (Paperless' titles and links) |
+| `zusammen` | the stack one document, from the kept pages in reading order without the blank ones; with one already, its new title |
+| `trennen` | the split again, as `plan.json` holds it, after a `zusammen` |
+| `titel` | another title, `nummer` for one of several |
+| `start` | a stack to scan, with `fuer`, `wie`, `titel` |
+
+Only a stack the person started, and never by its id: for anyone else it is
+not there. `zitat`, the text of a message they replied to, picks the stack
+that message was about. A change is noted in `stapel.json` (`umlegen`) and done
+in steps, so a restart goes on: uploaded, found by checksum, given whose the
+replaced ones were (never wider: the household's only when all were), their
+tags, date, sender, type and fields, and only then the replaced ones go to
+Paperless' trash. One message says what was done; none before. Dokumente
+trashes only its own and the household's; a person's own go by laib's
+workflow on the tag `In den Papierkorb`, and without it stay, tagged
+`Doppelt`, and the message says so. No evaluation runs meanwhile
+(`doppelt.py` would take the new for a second scan). It goes for as long as
+the stack is kept (`SCAN_KEEP_DAYS`). Paperless' own merge
+(`bulk_edit merge`) is not used: it takes only documents its user owns, and
+only what is still there of them, and deletes them on its own.
+
 **A form whose pages count on is one document**: „Seite 3 von 6“ right behind
 „Seite 2 von 6“ of the same sender continues it, whatever dates and headings
 it has; pages naming one `Antragsnummer` stay together too, but for a letter
@@ -167,8 +199,8 @@ right before it (the one move left: a page one found right behind its page
 two goes first). A window the model answers incompletely twice is asked
 again in pieces of 8 pages. A document whose pages the model never answered
 for, that starts with a page two, or that runs 6 pages and more with hardly
-a page that says it goes on, is named in the closing message („Bitte in
-Paperless prüfen, ob richtig getrennt …“), in `plan.json` and in its line of
+a page that says it goes on, is named in the closing message („Bitte
+ansehen, ob richtig getrennt …“), in `plan.json` and in its line of
 `letzte` as `"pruefen": "<why>"`.
 
 **Status:** `/data/laib-status.json` as the scan wrote it (with `fuer`

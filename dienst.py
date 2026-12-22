@@ -13,9 +13,12 @@ Paperless' token and the model through the lease's proxy; its lines
 eingang, which tells the owner; its other lines go to the log. What the
 last run did goes into the scan's status as „auswertung“.
 
-The listener is for Paperless only: laib binds it where Paperless' pod
-reaches the host (as Homes' 8650) and keeps it from the LAN; the token is
-the box's, generated, never typed.
+The listener is for Paperless and Homes: laib binds it where their pods
+reach the host (as Homes' 8650) and keeps it from the LAN; the tokens are
+the box's, generated, never typed. Homes' POST /stapel (the Haushalt bearer,
+as Dokumente's own way to Homes) hands on a person's wish for a stack they
+started: {"person", "aktion": letzter | zusammen | trennen | titel | start,
+"titel"?, "nummer"?, "zitat"?, "fuer"?, "wie"?}; scan.py's wunsch answers.
 """
 import hmac, importlib.util, json, os, subprocess, sys, threading, time, traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -101,6 +104,8 @@ class Auswertung:
 
     def faellig(self, now, seit_lauf):
         """the reason a run is due now, or "" """
+        if self.dienst is not None and self.dienst.umlegen:
+            return ""   # a stack is being put together or apart: doppelt.py would take its new documents for a second scan of the old ones
         with self.lock:
             if self.erster and (now - self.letzter >= self.ruhe or now - self.erster >= self.spaetestens):
                 self.erster = self.letzter = 0.0
@@ -412,14 +417,14 @@ def satz_lauf(lauf, anlass):
     return ("Nach neuen Dokumenten ausgewertet. " if anlass == "neue Dokumente" else "Ausgewertet. ") + was
 
 
-def hook_handler(auswertung, token):
+def hook_handler(auswertung, token, homes=""):
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
 
-        def antwort(self, code, text=""):
+        def antwort(self, code, text="", art="text/plain"):
             self.send_response(code)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Type", art + "; charset=utf-8")
             self.end_headers()
             self.wfile.write(text.encode())
 
@@ -430,7 +435,17 @@ def hook_handler(auswertung, token):
 
         def do_POST(self):
             n = min(int(self.headers.get("Content-Length") or 0), 1 << 16)
-            self.rfile.read(n)
+            roh = self.rfile.read(n)
+            if self.path == "/stapel" and auswertung.dienst is not None:
+                if not homes or not hmac.compare_digest(self.headers.get("Authorization", "").encode(), ("Bearer " + homes).encode()):
+                    return self.antwort(401)
+                try:
+                    wunsch = json.loads(roh)
+                    if not isinstance(wunsch, dict):
+                        raise ValueError
+                except ValueError:
+                    return self.antwort(400, "erwartet: {person, aktion}")
+                return self.antwort(200, json.dumps(auswertung.dienst.wunsch(wunsch), ensure_ascii=False), "application/json")
             if self.path.split("?")[0] != "/hook":
                 return self.antwort(404)
             if not token or not hmac.compare_digest(self.headers.get("X-Dokumente-Token", ""), token):
@@ -441,13 +456,14 @@ def hook_handler(auswertung, token):
 
 
 def lausche(auswertung, env):
-    """the hook's listener; none without a token"""
-    token = env.get("DOKUMENTE_WEBHOOK_TOKEN", "").strip()
+    """the listener, for Paperless' hook and Homes' wishes; none without either token"""
+    token, homes = env.get("DOKUMENTE_WEBHOOK_TOKEN", "").strip(), env.get("HAUSHALT_TOKEN", "").strip()
     if not token:
         log("kein DOKUMENTE_WEBHOOK_TOKEN: neue Dokumente kommen nur stündlich dran")
+    if not token and not homes:
         return None
     host, _, port = env.get("DOKUMENTE_LISTEN", "0.0.0.0:8720").rpartition(":")
-    srv = ThreadingHTTPServer((host or "0.0.0.0", int(port)), hook_handler(auswertung, token))
+    srv = ThreadingHTTPServer((host or "0.0.0.0", int(port)), hook_handler(auswertung, token, homes))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     log("lauscht auf %s:%s/hook" % (host, srv.server_port))
     return srv
