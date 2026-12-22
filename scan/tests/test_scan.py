@@ -692,7 +692,7 @@ class Dienst(unittest.TestCase):
         self.assertEqual(s["zustand"], "fertig", s)
         self.assertEqual(self.abgelegt(), ["2021-02-03 ASV - Abfallgebühren.pdf", "2023-05-01 Mosel - Rechnung Schornsteinfeger.pdf"])
         self.assertEqual(len(self.meldungen), 2)
-        self.assertTrue(self.meldungen[1][1].startswith("Scan fertig: 3 Blatt, 6 Seiten, 3 leer entfernt, 2 Dokumente"), self.meldungen[1][1])
+        self.assertTrue(self.meldungen[1][1].startswith("Scan fertig: 2 Dokumente in Paperless (6 Seiten, 3 leer entfernt)."), self.meldungen[1][1])
         # the model saw the content pages, front first, the blanks never, numbered as sent (#808)
         self.assertEqual(__import__("re").findall(r"--- Seite (\d+) ---\n(\w+)", gefragt[0]), [("1", "Bezirksschornsteinfeger"), ("2", "Fortsetzung"), ("3", "Abfallwirtschaft")])
         self.assertNotIn("umgedreht", self.meldungen[1][1], "a stack laid as it should is not turned")
@@ -716,7 +716,7 @@ class Dienst(unittest.TestCase):
         self.auftrag(dienst, "start")
         self.assertEqual([t.split()[0] for _, t in gefragt[0]], ["Stadtwerke", "Fortsetzung", "Tischlerei"])
         text = self.meldungen[-1][1]
-        self.assertTrue(text.startswith("Scan fertig: 3 Blatt, 6 Seiten, 3 leer entfernt, 2 Dokumente"), text)
+        self.assertTrue(text.startswith("Scan fertig: 2 Dokumente in Paperless (6 Seiten, 3 leer entfernt)."), text)
         self.assertIn("Der Stapel lag mit der Schrift nach oben; die Reihenfolge ist umgedreht.", text)
         ordner = os.path.join(self.cfg.data, self.status()["stapel"])
         with open(os.path.join(ordner, "plan.json")) as f:
@@ -764,7 +764,7 @@ class Dienst(unittest.TestCase):
             {"seiten": [{"seite": 1, "neu": True}], "dokumente": [{"erste_seite": 1, "absender": "Stadtwerke", "titel": "Abschlag"}]}))
         self.auftrag(dienst, "start")
         text = self.meldungen[-1][1]
-        self.assertIn("Bitte in Paperless prüfen, ob richtig getrennt", text)
+        self.assertIn("Bitte ansehen, ob richtig getrennt", text)
         self.assertIn("- Stadtwerke - Abschlag: das Modell hat für 2 Seiten nicht geantwortet", text)
         self.assertEqual(self.status()["letzte"][0]["dokumente"][0]["pruefen"], "das Modell hat für 2 Seiten nicht geantwortet")
         with open(os.path.join(self.cfg.data, self.status()["letzte"][0]["stapel"], "plan.json")) as f:
@@ -830,7 +830,7 @@ class Dienst(unittest.TestCase):
         self.assertNotIn("tesseract", calls)
         self.assertEqual(len(self.meldungen), 1)
         self.assertEqual(self.meldungen[0][0], "mama")
-        self.assertTrue(self.meldungen[0][1].startswith("Scan fertig: Scan_0001.pdf: 3 Seiten, 1 leer entfernt, 2 Dokumente"), self.meldungen[0][1])
+        self.assertTrue(self.meldungen[0][1].startswith("Scan fertig: 2 Dokumente in Paperless (3 Seiten, 1 leer entfernt)."), self.meldungen[0][1])
         st = self.status()
         self.assertTrue(os.path.exists(os.path.join(self.cfg.data, st["stapel"], "original.pdf")))
 
@@ -1102,7 +1102,7 @@ class Dienst(unittest.TestCase):
         self.assertEqual(self.abgelegt(), ["2024-01-01 Bezirksschornsteinfeger - Titel 1.pdf",
                                            "2024-01-02 Abfallwirtschaft - Titel 2.pdf", "2024-01-03 Tischlerei - Titel 3.pdf"])
         text = self.meldungen[-1][1]
-        self.assertTrue(text.startswith("Scan fertig: 6 Blatt, 12 Seiten, 6 leer entfernt, 3 Dokumente"), text)
+        self.assertTrue(text.startswith("Scan fertig: 3 Dokumente in Paperless (12 Seiten, 6 leer entfernt)."), text)
         self.assertIn("\n2 Trennblätter erkannt.", text)
         ordner = os.path.join(self.cfg.data, self.status()["stapel"])
         with open(os.path.join(ordner, "plan.json")) as f:
@@ -1201,7 +1201,7 @@ class Dienst(unittest.TestCase):
                          "the split documents, never „Stapel unsortiert“ beside them")
         self.assertEqual(len(self.meldungen), 2)
         text = self.meldungen[1][1]
-        self.assertTrue(text.startswith("Scan fertig: 3 Blatt, 6 Seiten, 3 leer entfernt, 2 Dokumente"), text)
+        self.assertTrue(text.startswith("Scan fertig: 2 Dokumente in Paperless (6 Seiten, 3 leer entfernt)."), text)
         self.assertIn("Das Trennen ist nachgeholt.", text)
         self.assertIn("die Reihenfolge ist umgedreht", text, "the face-up turn holds on the redo")
         self.assertEqual([t.split()[0] for _, t in gefragt[1]], ["Stadtwerke", "Fortsetzung", "Tischlerei"])
@@ -1312,6 +1312,7 @@ class FakePaperless:
         self.users = {"dokumente": self.ICH, "mama": 3, "papa": 4}
         self.perms = ["view_document", "change_document", "add_document"]
         self.tags, self.docs, self.wartet, self.anfragen = {}, [], [], []
+        self.papierkorb, self.ablauf = [], False   # ablauf: laib's workflow on the tag scan.PAPIERKORB
         self.weg, self.summe = False, "sha256"
         self.felder = {"Anbieter": 1, "Stapel": 2}   # laib#909 makes „Stapel“
 
@@ -1326,6 +1327,8 @@ class FakePaperless:
             return {"permissions": list(self.perms)}
         if pfad == "/api/users/":
             return {"results": [{"id": i, "username": n} for n, i in self.users.items() if n == q["username__iexact"].lower()]}
+        if pfad == "/api/tags/" and method == "GET" and "name__iexact" not in q:
+            return {"results": [{"id": i, "name": n} for n, i in self.tags.items()]}
         if pfad == "/api/tags/" and method == "GET":
             return {"results": [{"id": i, "name": n} for n, i in self.tags.items() if n.lower() == q["name__iexact"].lower()]}
         if pfad == "/api/tags/":
@@ -1342,28 +1345,35 @@ class FakePaperless:
             return "task-%d" % len(self.wartet)
         if pfad == "/api/custom_fields/":
             return {"results": [{"id": i, "name": n} for n, i in self.felder.items() if n.lower() == q["name__iexact"].lower()]}
-        if pfad.startswith("/api/documents/") and pfad != "/api/documents/" and method == "GET":
-            d = next(d for d in self.docs if d["id"] == int(pfad.split("/")[3]))
-            return {"id": d["id"], "custom_fields": list(d.get("custom_fields") or []),
-                    "permissions": {"view": {"users": list(d.get("view") or []) + list(d.get("andere") or []), "groups": []},
-                                    "change": {"users": list(d.get("andere") or []), "groups": []}}}
-        if pfad.startswith("/api/documents/") and method == "PATCH" and "custom_fields" in body:
-            d = next(d for d in self.docs if d["id"] == int(pfad.split("/")[3]))
-            if d["owner"] not in (None, self.ICH) and self.ICH not in d["view"]:
-                raise scan.PaperlessWeg("Paperless: 403 bei PATCH " + pfad, 403)
-            d["custom_fields"] = body["custom_fields"]
-            return {"id": d["id"]}
+        if pfad.startswith("/api/documents/") and pfad != "/api/documents/":
+            d = next((d for d in self.docs if d["id"] == int(pfad.split("/")[3])), None)
+            if d is None:
+                raise scan.PaperlessWeg("Paperless: 404 bei %s %s" % (method, pfad), 404)
+            return self.eins(method, pfad, d, body)
         if pfad == "/api/documents/" and method == "GET":
             # Paperless 3 keeps the SHA-256 as `checksum`, Paperless 2 the MD5: the fake is one or the other
             return {"results": [{"id": d["id"], "owner": d["owner"]} for d in self.docs
                                 if d[self.summe] == q["checksum__iexact"] and (d["owner"] in (None, self.ICH) or self.ICH in d["view"])]}
-        if pfad.startswith("/api/documents/") and method == "PATCH":
-            d = next(d for d in self.docs if d["id"] == int(pfad.split("/")[3]))
-            if d["owner"] not in (None, self.ICH):
-                raise scan.PaperlessWeg("Paperless: 403 bei PATCH " + pfad, 403)
-            d["owner"], d["view"] = body["owner"], body["set_permissions"]["view"]["users"]
-            return {"id": d["id"]}
         raise AssertionError("unerwartet: %s %s" % (method, path))
+
+    def eins(self, method, pfad, d, body):
+        """one document: read, changed (its owner and rights only by its owner, or anyone while nobody's), deleted (the same)"""
+        if method == "GET":
+            return {**{k: d.get(k) for k in ("id", "title", "owner", "created", "correspondent", "document_type")}, "tags": list(d.get("tags") or []),
+                    "custom_fields": list(d.get("custom_fields") or []),
+                    "permissions": {"view": {"users": list(d.get("view") or []) + list(d.get("andere") or []), "groups": []},
+                                    "change": {"users": list(d.get("andere") or []), "groups": []}}}
+        verboten = d["owner"] not in (None, self.ICH)
+        if verboten and (method == "DELETE" or self.ICH not in d["view"] or "owner" in body or "set_permissions" in body):
+            raise scan.PaperlessWeg("Paperless: 403 bei %s %s" % (method, pfad), 403)
+        if method == "DELETE" or self.ablauf and self.tags.get(scan.PAPIERKORB) in (body.get("tags") or []):
+            self.docs.remove(d)
+            self.papierkorb.append(d)
+            return None
+        d.update({k: v for k, v in body.items() if k != "set_permissions"})
+        if "set_permissions" in body:
+            d["view"], d["andere"] = body["set_permissions"]["view"]["users"], []
+        return {"id": d["id"]}
 
     def stapel(self, d):
         return next((c["value"] for c in d.get("custom_fields") or [] if c["field"] == self.felder.get("Stapel")), None)
@@ -1379,7 +1389,7 @@ class FakePaperless:
                                 "md5": hashlib.md5(inhalt).hexdigest(), "sha256": hashlib.sha256(inhalt).hexdigest()})
         for d in self.wartet:
             if not any(x["md5"] == d["md5"] for x in self.docs):
-                self.docs.append({**d, "id": 1 + len(self.docs)})
+                self.docs.append({**d, "id": 1 + max((x["id"] for x in self.docs + self.papierkorb), default=0)})
         self.wartet = []
 
 
@@ -1708,7 +1718,7 @@ class NurFuerMich(unittest.TestCase):
         self.assertTrue(self.bis(lambda: len(self.meldungen) == 2 and not dienst.in_arbeit and not dienst.reihe), self.meldungen)
         (p1, t1), (p2, t2) = self.meldungen
         self.assertEqual((p1, p2), ("mama", "papa"), "each stack its own closing message, in order")
-        self.assertTrue(t1.startswith("Scan fertig: 2 Blatt, 4 Seiten, 2 leer entfernt, 2 Dokumente in Paperless"), t1)
+        self.assertTrue(t1.startswith("Scan fertig: 2 Dokumente in Paperless (4 Seiten, 2 leer entfernt)."), t1)
         self.assertIn("2 Dokumente nur für dich", t2)
         self.assertEqual(len(self.consume()), 2, "the household's stack through the consume folder")
         self.assertEqual(len(self.pl.wartet), 2, "the private one as uploads")
@@ -1788,6 +1798,224 @@ class NurFuerMich(unittest.TestCase):
         self.pl.einlesen()
         dienst.tick()
         self.assertEqual({d["owner"] for d in self.pl.docs}, {3})
+
+
+class Umlegen(unittest.TestCase):
+    """the person answers „Scan fertig“: the stack one document, the split again, another title (invented letters)"""
+    setUp, tearDown, dienst, consume = NurFuerMich.setUp, NurFuerMich.tearDown, NurFuerMich.dienst, NurFuerMich.consume
+    auftrag, status, runs, hole = Dienst.auftrag, Dienst.status, Dienst.runs, Dienst.hole
+
+    def gescannt(self, fuer="haushalt", person="papa", **mehr):
+        """a stack the box split into two documents, both in Paperless"""
+        dienst = self.dienst()
+        self.auftrag(dienst, "start", person=person, fuer=fuer, **mehr)
+        self.pl.einlesen(self.cfg.consume)
+        dienst.tick()
+        return dienst
+
+    def wunsch(self, dienst, aktion, person="papa", **mehr):
+        return dienst.wunsch({"person": person, "aktion": aktion, **mehr})
+
+    def durch(self, dienst, n=10):
+        for _ in range(n):
+            dienst.tick()
+            self.pl.einlesen()
+
+    def titel(self):
+        return sorted(d["title"] for d in self.pl.docs)
+
+    def test_the_stack_becomes_one_document_with_the_title_and_the_split_ones_go_to_the_trash_after(self):
+        dienst = self.gescannt()
+        self.pl.tags.update({"Auto": 7, "prüfen": 8, "Haushalt": 9})
+        for d in self.pl.docs:
+            d["tags"] = [7, 8, 9]
+        self.pl.docs[0].update(created="2024-03-02", correspondent=5, custom_fields=self.pl.docs[0]["custom_fields"] + [{"field": 1, "value": "Muster"}])
+        a = self.wunsch(dienst, "zusammen", titel="Antrag Kfz Versicherung")
+        self.assertTrue(a["ok"] and a["laeuft"], a)
+        self.assertIn("fertig ist es noch nicht", a["text"])
+        self.assertIn("ein Dokument mit 2 Seiten: „Antrag Kfz Versicherung“", a["text"])
+        gesendet_ = len(self.meldungen)
+        dienst.tick()
+        self.assertEqual(self.pl.wartet[0]["title"], "Antrag Kfz Versicherung")
+        dienst.tick()
+        self.assertEqual((len(self.pl.docs), self.pl.papierkorb), (2, []), "nothing goes before Paperless has the joined one")
+        self.assertEqual(len(self.meldungen), gesendet_, "and nothing is claimed before")
+        self.durch(dienst)
+        self.assertEqual(self.titel(), ["Antrag Kfz Versicherung"])
+        self.assertEqual(len(self.pl.papierkorb), 2)
+        d = self.pl.docs[0]
+        self.assertEqual((d["owner"], sorted(d["tags"]), d["created"], d["correspondent"]), (None, sorted([7, 9, self.pl.tags["Stapel"]]), "2024-03-02", 5))
+        self.assertEqual(self.pl.stapel(d), self.status()["letzte"][0]["stapel"])
+        self.assertIn({"field": 1, "value": "Muster"}, d["custom_fields"])
+        self.assertNotEqual(d["name"][:-4], d["title"], "the title is the person's, not the file's name: ordnen leaves it")
+        self.assertEqual(len(self.meldungen), gesendet_ + 1)
+        an, text = self.meldungen[-1]
+        self.assertEqual(an, "papa")
+        self.assertTrue(text.startswith("Jetzt ein Dokument mit 2 Seiten: „Antrag Kfz Versicherung“"), text)
+        self.assertIn("Papierkorb", text)
+        self.assertEqual([x["titel"] for x in self.status()["letzte"][0]["dokumente"]], ["Antrag Kfz Versicherung"])
+        self.assertFalse(self.wunsch(dienst, "zusammen")["ok"], "it is one already: nothing filed twice")
+
+    def test_the_pages_are_in_reading_order_without_the_blank_ones(self):
+        dienst, gebaut = self.gescannt(), []
+        bauen = scan.pdf_aus_bildern
+        scan.pdf_aus_bildern = lambda cfg, bilder, ziel: gebaut.append([os.path.basename(b) for b in bilder]) or bauen(cfg, bilder, ziel)
+        self.wunsch(dienst, "zusammen", titel="Antrag")
+        self.durch(dienst)
+        self.assertEqual(gebaut, [["s-1.pnm", "s-3.pnm"]])
+
+    def test_only_who_started_the_stack_changes_it_and_to_others_it_is_not_there(self):
+        dienst = self.gescannt()
+        for akt in ("letzter", "zusammen", "trennen", "titel"):
+            a = self.wunsch(dienst, akt, person="mama", titel="Meins")
+            self.assertFalse(a["ok"])
+            self.assertNotIn("Mosel", a["text"])
+            self.assertIn("Von dir habe ich keinen Scan", a["text"])
+        self.assertFalse(self.wunsch(dienst, "zusammen", person="")["ok"])
+        self.assertEqual((len(self.pl.docs), dienst.umlegen), (2, {}))
+
+    def test_nur_fuer_mich_stays_the_persons(self):
+        dienst = self.gescannt(fuer="person", person="mama")
+        dienst.tick()
+        self.pl.ablauf, self.pl.tags[scan.PAPIERKORB] = True, 77
+        self.wunsch(dienst, "zusammen", person="mama", titel="Antrag")
+        self.durch(dienst)
+        self.assertEqual([(d["title"], d["owner"], d["view"]) for d in self.pl.docs], [("Antrag", 3, [FakePaperless.ICH])])
+        self.assertEqual(len(self.pl.papierkorb), 2, "a person's own go by laib's workflow")
+
+    def test_without_the_workflow_a_persons_old_ones_stay_marked_and_the_message_says_so(self):
+        dienst = self.gescannt(fuer="person", person="mama")
+        dienst.tick()
+        self.wunsch(dienst, "zusammen", person="mama", titel="Antrag")
+        self.durch(dienst, 12)
+        self.assertEqual(len(self.pl.docs), 3)
+        self.assertEqual([self.pl.tags["Doppelt"] in d["tags"] for d in self.pl.docs], [True, True, False])
+        self.assertIn("2 alte sind noch da: in Paperless den Tag „Doppelt“", self.meldungen[-1][1])
+        self.assertNotIn("Papierkorb", self.meldungen[-1][1])
+
+    def test_whose_it_is_is_never_wider_than_its_parts(self):
+        ich = FakePaperless.ICH
+        for eins, zwei, erwartet in ((None, None, None), (None, 3, 3), (ich, None, ich), (3, 4, 4), (ich, 3, 3)):
+            self.tearDown()
+            self.setUp()
+            dienst = self.gescannt()
+            self.pl.tags.update({"Haushalt": 9, "Eingang": 10})
+            for d, o in zip(self.pl.docs, (eins, zwei)):
+                d.update(owner=o, view=[ich], tags=[9] if o is None else [10])
+            self.pl.ablauf, self.pl.tags[scan.PAPIERKORB] = True, 77
+            self.wunsch(dienst, "zusammen", titel="Antrag")
+            self.durch(dienst)
+            d = next(d for d in self.pl.docs if d["title"] == "Antrag")
+            self.assertEqual(d["owner"], erwartet, (eins, zwei))
+            self.assertEqual(9 in d["tags"], erwartet is None, "the tag Haushalt would hand it to everybody")
+            self.assertEqual(10 in d["tags"], erwartet == ich, "still to be sorted")
+
+    def test_wieder_trennen_brings_the_split_back_and_the_joined_one_goes(self):
+        dienst = self.gescannt()
+        vorher = self.titel()
+        self.assertFalse(self.wunsch(dienst, "trennen")["ok"], "nothing was put together yet")
+        self.wunsch(dienst, "zusammen", titel="Antrag")
+        self.durch(dienst)
+        self.assertTrue(self.wunsch(dienst, "trennen")["ok"])
+        self.durch(dienst)
+        self.assertEqual(self.titel(), vorher)
+        self.assertEqual({(d["owner"], self.pl.stapel(d)) for d in self.pl.docs}, {(None, self.status()["letzte"][0]["stapel"])})
+        self.assertIn("Antrag", [d["title"] for d in self.pl.papierkorb])
+        self.assertTrue(self.meldungen[-1][1].startswith("Wieder 2 Dokumente"))
+        self.assertTrue(self.wunsch(dienst, "zusammen", titel="Doch")["ok"], "and together again")
+
+    def test_a_restart_in_every_step_goes_on_and_files_it_once(self):
+        dienst = self.gescannt()
+        self.wunsch(dienst, "zusammen", titel="Antrag")
+        for _ in range(6):
+            dienst = scan.Dienst(self.cfg)
+            dienst.tick()
+            self.pl.einlesen()
+        self.assertEqual(self.titel(), ["Antrag"])
+        self.assertEqual(sum(1 for m, p in self.pl.anfragen if p.endswith("post_document/")), 1)
+        self.assertEqual(sum(t.startswith("Jetzt ein Dokument") for _, t in self.meldungen), 1)
+
+    def test_paperless_away_is_waited_out_and_a_refused_document_leaves_the_old_ones(self):
+        dienst = self.gescannt()
+        self.wunsch(dienst, "zusammen", titel="Antrag")
+        self.pl.weg = True
+        dienst.tick()
+        self.assertFalse(self.wunsch(dienst, "letzter")["ok"])
+        self.pl.weg = False
+        dienst.tick()
+        self.pl.wartet = []   # Paperless refused it
+        echt = dienst.now
+        dienst.now = lambda: echt() + 2 * 3600
+        dienst.tick()
+        self.assertEqual((len(self.pl.docs), self.pl.papierkorb, dienst.umlegen), (2, [], {}))
+        self.assertIn("Das hat nicht geklappt", self.meldungen[-1][1])
+        self.assertIn("wie sie waren", self.meldungen[-1][1])
+
+    def test_a_document_of_another_stack_is_never_trashed(self):
+        dienst = self.gescannt()
+        self.pl.docs[0]["custom_fields"] = [{"field": 2, "value": "2020-01-01T10-00-00"}]
+        self.wunsch(dienst, "zusammen", titel="Antrag")
+        self.durch(dienst)
+        self.assertEqual([d["id"] for d in self.pl.papierkorb], [2])
+
+    def test_the_last_scan_says_when_pages_and_documents_as_paperless_names_them_now(self):
+        dienst = self.gescannt()
+        self.cfg.paperless_public_url = "https://paperless.example"
+        erstes = int(self.wunsch(dienst, "letzter")["dokumente"][0]["link"].split("/")[-2])
+        next(d for d in self.pl.docs if d["id"] == erstes)["title"] = "Von Hand umbenannt"
+        a = self.wunsch(dienst, "letzter")
+        self.assertEqual((a["ok"], a["seiten"], len(a["dokumente"])), (True, 2, 2))
+        self.assertIn("heute", a["text"])
+        self.assertIn("2 Seiten, 2 Dokumente:\n1. Von Hand umbenannt\n2. ", a["text"])
+        self.assertEqual(a["dokumente"][0]["link"], "https://paperless.example/documents/%d/details" % erstes)
+
+    def test_another_title_for_one_of_several_or_the_only_one(self):
+        dienst = self.gescannt()
+        self.assertIn("Welches soll so heißen?\n1. ", self.wunsch(dienst, "titel", titel="Neu")["text"])
+        self.assertTrue(self.wunsch(dienst, "titel", titel="Neu", nummer="2")["ok"])
+        self.assertEqual(self.wunsch(dienst, "letzter")["dokumente"][1]["titel"], "Neu")
+        self.assertEqual(self.titel().count("Neu"), 1)
+        self.wunsch(dienst, "zusammen", titel="Antrag")
+        self.durch(dienst)
+        a = self.wunsch(dienst, "zusammen", titel="Antrag Kfz")   # „ein Dokument, Titel …“ on one document is its title
+        self.assertIn("Heißt jetzt „Antrag Kfz“", a["text"])
+        self.assertEqual(self.titel(), ["Antrag Kfz"])
+
+    def test_a_quoted_message_means_its_stack_not_the_newest(self):
+        dienst = self.gescannt()
+        erste = self.meldungen[-1][1]
+        self.assertIn("Gehört alles zusammen? Antworte: ein Dokument, Titel", erste)
+        scan.time.sleep(1.1)
+        self.runs(([leer(65), vorne(66, BRIEF_1)], "scanimage: sane_start: Document feeder out of documents"))
+        self.auftrag(dienst, "start", person="papa", wie="eins", titel="Zweiter Stapel")
+        self.assertEqual(self.wunsch(dienst, "letzter")["dokumente"][0]["titel"], "Zweiter Stapel")
+        self.assertEqual(len(self.wunsch(dienst, "letzter", zitat=erste[:90] + "…")["dokumente"]), 2)
+        a = self.wunsch(dienst, "zusammen", zitat="Scan fertig: 9 Dokumente in Paperless (99 Seiten).")
+        self.assertFalse(a["ok"])
+        self.assertIn("Zu dieser Nachricht habe ich den Scan nicht mehr", a["text"])
+        self.assertEqual(len(self.wunsch(dienst, "letzter", zitat="Was gibt es heute zu essen?")["dokumente"]), 1, "another message quoted: the newest")
+
+    def test_alles_ein_dokument_at_the_start_asks_nobody_where_to_split(self):
+        dienst = self.gescannt(wie="eins", titel="Antrag Kfz Versicherung")
+        self.assertEqual(self.titel(), ["Antrag Kfz Versicherung"])
+        self.assertNotEqual(self.pl.docs[0]["name"], "Antrag Kfz Versicherung.pdf")
+        self.assertTrue(self.meldungen[-1][1].startswith("Scan fertig: 1 Dokument in Paperless (4 Seiten, 2 leer entfernt).\n- Antrag Kfz Versicherung\nAnderer Titel?"))
+        a = self.wunsch(dienst, "start", fuer="person", wie="eins", titel="X")
+        self.assertTrue(a["ok"])
+        with open(glob.glob(os.path.join(self.cfg.data, "auftrag", "*.json"))[0]) as f:
+            o = json.load(f)
+        self.assertEqual({k: o[k] for k in ("aktion", "person", "fuer", "wie", "titel")}, {"aktion": "start", "person": "papa", "fuer": "person", "wie": "eins", "titel": "X"})
+
+    def test_a_long_message_keeps_the_line_how_to_put_it_right(self):
+        viele = [{"seite": n, "neu": True} for n in range(1, 13)]
+        self.runs(([b for n in range(12) for b in (leer(100 + n), vorne(130 + n, BRIEF_A1.replace("\n", " %d\n" % n)))], "scanimage: sane_start: Document feeder out of documents"))
+        d = scan.Dienst(self.cfg)
+        dok = [{"erste_seite": n, "absender": "Ein langer Absender mit vielen Worten", "titel": "Ein sehr langer Titel mit sehr vielen Worten %d" % n} for n in range(1, 13)]
+        d.verarbeiten = lambda stapel, frage=None, v=d.verarbeiten: v(stapel, lambda m: json.dumps({"seiten": viele, "dokumente": dok}))
+        self.auftrag(d, "start", person="papa")
+        text = self.meldungen[-1][1]
+        self.assertLess(len(text), 1000, "bote-notify cuts there")
+        self.assertTrue(text.endswith("Antworte: ein Dokument, Titel …"), text)
 
 
 def glob_stapel(cfg):

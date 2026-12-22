@@ -66,11 +66,14 @@ FAST_HELL = 0.88    # no text at all from here up: blank (#808), a photo is dark
 GLEICHMAESSIG = 12  # no text and this little spread of grey: a blank back of coloured paper, however dark (dokumente#2: 8-9)
 FENSTER, SCHRITT, AB_FENSTER = 30, 25, 40   # big stacks go to the model in overlapping windows
 KLEIN = 8           # pages a window's answer left out twice: asked again in pieces this big (dokumente#12)
+LISTE, KURZ = 6, 70  # documents a message names before „… und 3 weitere“, and how much of each title
 LANG = 6            # a document this long whose pages hardly say they go on: the person is asked to check it
 EPSON2 = 1865       # the epson2 backend's network port (#589)
 TRENNER = "PATCH T" # a separator sheet's code (#814): Paperless-ngx' default CONSUMER_BARCODE_STRING
 NACHHOLEN, EIN_TAG = 3, 86400    # a split the model failed: redone at most 3 times within a day (#831)
 WARTEN = (600, 3600, 4 * 3600)   # before each try, from the last failure: llama back from a restart, then longer
+PAPIERKORB = "In den Papierkorb"  # the tag on which laib's workflow puts a person's own document into Paperless' trash
+UMLEGEN_VERSUCHE = 6             # the replaced documents looked for this often (uebergabe_s apart) before the person is asked to delete them
 NICHT_ANGENOMMEN = 3600          # an upload Paperless has not filed after this long: refused (a duplicate, mostly)
 
 
@@ -819,6 +822,10 @@ def modell(cfg, warte=None):
 
 # ---- PDFs, names, the consume folder ----
 
+def anzahl(n, eins, viele):
+    return "%d %s" % (n, eins if n == 1 else viele)
+
+
 def sauber(s, n=60):
     s = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", s or "")
     return re.sub(r"\s+", " ", s).strip(" .-")[:n].strip()
@@ -865,6 +872,14 @@ def pdf_aus_original(original, seiten, ziel):
             r = run(["qpdf", ziel, "--replace-input", "--rotate=+%d:%d" % (s.drehung, i)])
             if r.returncode not in (0, 3):
                 raise RuntimeError("qpdf: " + (r.stderr or "").strip()[-300:])
+
+
+def pdf_aus_seiten(cfg, original, seiten, ziel):
+    """these pages, in this order, as one PDF: the original's own, or the scanned images"""
+    if original.lower().endswith(".pdf"):
+        pdf_aus_original(original, seiten, ziel)
+    else:
+        pdf_aus_bildern(cfg, [s.bild for s in seiten], ziel)
 
 
 def ablegen(cfg, pdf, name):
@@ -969,10 +984,23 @@ class Paperless:
             t = self.anfrage("POST", "/api/tags/", {"name": name, "matching_algorithm": 0, "owner": None})
         return t["id"]
 
-    def hochladen(self, pdf, name, tag):
+    def tags(self):
+        """every tag Dokumente sees: name (folded) → id"""
+        return {str(t.get("name", "")).casefold(): t["id"] for t in (self.anfrage("GET", "/api/tags/?page_size=10000") or {}).get("results") or []}
+
+    def dokument(self, doc):
+        """a document as Paperless has it now, with who may see it; None when it is gone (deleted, in the trash)"""
+        try:
+            return self.anfrage("GET", "/api/documents/%d/?full_perms=true" % doc)
+        except PaperlessWeg as e:
+            if e.code in (403, 404):
+                return None
+            raise
+
+    def hochladen(self, pdf, name, tag, titel=""):
         with open(pdf, "rb") as f:
             inhalt = f.read()
-        self.anfrage("POST", "/api/documents/post_document/", form=[("document", (name, inhalt)), ("title", name[:-4]), ("tags", str(tag))])
+        self.anfrage("POST", "/api/documents/post_document/", form=[("document", (name, inhalt)), ("title", titel or name[:-4]), ("tags", str(tag))])
 
     def mit_pruefsumme(self, summen):
         """the documents Dokumente sees with this original's checksum: (id, owner). Paperless 3 keeps
@@ -1011,6 +1039,24 @@ class Paperless:
             users = [u for u in ((alt.get(k) or {}).get("users") or []) if u != besitzer]
             rechte[k] = {"users": sorted(set(users) | {ich}), "groups": list((alt.get(k) or {}).get("groups") or [])}
         self.anfrage("PATCH", "/api/documents/%d/" % doc, {"owner": besitzer, "set_permissions": rechte})
+
+
+def nein(text):
+    return {"ok": False, "text": text}
+
+
+def kurz(t):
+    return t if len(t) <= KURZ else t[:KURZ - 1].rstrip() + "…"
+
+
+def eine_zeile(s):
+    return " ".join(str(s or "").split())
+
+
+def wann(zeit, now):
+    """a stack by when it began: „heute 17:07“, „20.12. 09:30“"""
+    t = datetime.datetime.strptime(zeit, "%Y-%m-%dT%H-%M-%S")
+    return ("heute " if t.date() == datetime.datetime.fromtimestamp(now).date() else t.strftime("%d.%m. ")) + t.strftime("%H:%M")
 
 
 def rohseiten(roh, duplex):
@@ -1066,6 +1112,11 @@ class Stapel:
     phase: str = ""                # scannt | wartet-auf-rest | gescannt (queued) | trennt; "" once it ended (dokumente#14)
     eingereiht: float = 0          # when it joined the queue: a restart keeps the order
     pruefen: dict = field(default_factory=dict)    # document name → why its split is doubtful (dokumente#12)
+    wie: str = ""                  # "eins": the whole stack is one document (chosen at the start), "": the box splits it
+    titel: str = ""                # its title, when the person gave one with „eins“
+    meldung: str = ""              # the last message about it: a reply that quotes it means this stack
+    umlegen: dict = field(default_factory=dict)    # a change under way: wie (eins | getrennt), neu (its new documents), seit
+    umgelegt: str = ""             # "eins": put together after the split, plan.json still holds the split
 
 
 class Dienst:
@@ -1081,6 +1132,7 @@ class Dienst:
         self.nachholen = {}        # zeit → a stack whose split waits for the model (#831)
         self.gepingt = 0           # when the model was last asked whether it answers
         self.uebergabe = {}        # zeit → a stack „nur für mich“ whose documents are not all the person's yet
+        self.umlegen = {}          # zeit → a stack being put together or apart, until Paperless has the new and not the old
         self.markieren = {}        # zeit → a household stack whose documents Paperless has not shown with their id yet (dokumente#15)
         self.letzter_auftrag = {}  # the last order and whether it was taken (dokumente#16): Homes shows a refusal in place
         self.stapel_feld, self.feld_gefragt = 0, -3600   # Paperless' „Stapel“ field id, asked once; while missing, hourly
@@ -1133,7 +1185,7 @@ class Dienst:
                     "stapel": self.reihe[0], "mehr": {}}
         zustand, detail, stapel, mehr = oben["zustand"], oben["detail"], oben["stapel"], oben["mehr"]
         s = {"at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "detail": detail,
-             "zustand": zustand, "scanner": bool(self.cfg.scanner), "eingang": "scan-eingang",
+             "zustand": zustand, "scanner": bool(self.cfg.scanner), "eingang": "scan-eingang", "kann": ["wie"],
              "stapel": stapel.zeit if stapel else "", "person": stapel.person if stapel else "",
              "fuer": (stapel.fuer or "haushalt") if stapel else "", "letzte": self.letzte,
              "einzug": self.lage_scan["zustand"] if self.lage_scan else "frei",
@@ -1190,7 +1242,7 @@ class Dienst:
             self._ende(stapel, ende, meldung, dokumente, **zahlen)
 
     def _ende(self, stapel, ende, meldung, dokumente, **zahlen):
-        stapel.phase = ""
+        stapel.phase, stapel.meldung = "", meldung
         if stapel.nachholen:
             self.nachholen[stapel.zeit] = stapel
         else:
@@ -1210,8 +1262,8 @@ class Dienst:
     def dokument(self, stapel, datei):
         """one document of a stack's line in the status: its Paperless id once known (dokumente#15),
         and when Paperless did not take it, so"""
-        d = {"titel": datei[:-4], "datei": datei}
         e = next((e for e in stapel.privat + stapel.ablage if e.get("name") == datei), {})
+        d = {"titel": e.get("titel") or datei[:-4], "datei": datei}
         if e.get("id"):
             d["id"] = e["id"]
         if e.get("wie") in ("nicht angenommen", "schon da"):
@@ -1282,12 +1334,14 @@ class Dienst:
                     self.reihe.append(st)
                 elif raw.get("phase") in ("scannt", "trennt"):
                     kaputt.append(Stapel(**{k: v for k, v in raw.items() if k in Stapel.__dataclass_fields__}))
-                elif offen(raw) or offen(raw, "ablage"):
+                elif offen(raw) or offen(raw, "ablage") or raw.get("umlegen"):
                     st = Stapel(**{k: v for k, v in raw.items() if k in Stapel.__dataclass_fields__})
                     if offen(st):
                         self.uebergabe[st.zeit] = st
                     if offen(st, "ablage"):
                         self.markieren[st.zeit] = st
+                    if st.umlegen:
+                        self.umlegen[st.zeit] = st
             except (OSError, ValueError, TypeError, AttributeError):
                 continue
         self.reihe.sort(key=lambda st: (st.eingereiht, st.zeit))
@@ -1397,7 +1451,7 @@ class Dienst:
                 self.ordner_stapel(datei)
         if self.faden is None:
             self.arbeiten()
-        if (self.uebergabe or self.markieren) and self.now() - self.uebergeben_at >= self.cfg.uebergabe_s:
+        if (self.uebergabe or self.markieren or self.umlegen) and self.now() - self.uebergeben_at >= self.cfg.uebergabe_s:
             self.uebergeben()
         if self.now() - self.aufgeraeumt > 3600:
             self.aufraeumen()
@@ -1464,6 +1518,8 @@ class Dienst:
             else:
                 stapel = self.neuer_stapel("scanner", person)
                 stapel.fuer = "person" if fuer == "person" else ""
+                if a.get("wie") == "eins":
+                    stapel.wie, stapel.titel = "eins", sauber(str(a.get("titel") or ""), 120)
                 self.speichern(stapel)
                 self.angenommen(a)   # in the status with the stack's first „scannt“, before scanimage runs
                 self.scanner_stapel(stapel)
@@ -1522,6 +1578,9 @@ class Dienst:
             melde(self.cfg, person or stapel.person, "Den Stapel %s trenne ich erst neu, wenn seine Dokumente „nur für %s“ in Paperless sind: "
                   "Paperless hat sie noch nicht alle angenommen. Ich versuche es weiter." % (zeit, stapel.person))
             return
+        if zeit in self.umlegen:
+            melde(self.cfg, person or stapel.person, "Den Stapel %s trenne ich erst neu, wenn die Änderung an seinen Dokumenten fertig ist." % zeit)
+            return
         stapel.person = person if person and not stapel.fuer else stapel.person
         if not stapel.bilder and stapel.quelle == "scanner":
             # killed after the scanner was through but before the page list was saved (the box, 2026-10-29
@@ -1529,7 +1588,7 @@ class Dienst:
             stapel.bilder = rohseiten(os.path.join(self.ordner(stapel), "roh"), self.cfg.duplex)
             if stapel.bilder:
                 self.protokoll(stapel, "redo mit %d Rohseiten aus dem Archiv" % len(stapel.bilder))
-        stapel.abgelegt, stapel.privat, stapel.ablage, stapel.spaet, stapel.pruefen = [], [], [], False, {}
+        stapel.abgelegt, stapel.privat, stapel.ablage, stapel.spaet, stapel.pruefen, stapel.umgelegt = [], [], [], False, {}, ""
         with self.lock:
             self.markieren.pop(zeit, None)
             self.nachholen.pop(zeit, None)
@@ -1842,8 +1901,10 @@ class Dienst:
             return
         self.zustand("trennt", "trennt %d Seiten" % len(inhalt), stapel)
         hinweis, roh = "", []
-        if trenner:
-            docs, ohne, grund = benennen(stuecke(seiten), frage, roh)
+        if stapel.wie == "eins" and stapel.titel:   # one document with its title: nothing to ask the model
+            docs, leer_modell = [Dokument(seiten=inhalt, titel=stapel.titel)], []
+        elif trenner or stapel.wie == "eins":
+            docs, ohne, grund = benennen([inhalt] if stapel.wie == "eins" else stuecke(seiten), frage, roh)
             leer_modell = []
             if ohne:
                 hinweis = "Das Modell konnte %d von %d Dokumenten nicht benennen (%s): sie heißen „Dokument“." % (ohne, len(docs), grund)
@@ -1893,17 +1954,18 @@ class Dienst:
             os.makedirs(ordner)
         for i, d in enumerate(docs, 1):
             pdf = os.path.join(self.ordner(stapel), "dokument-%d.pdf" % i)
-            if original.lower().endswith(".pdf"):
-                pdf_aus_original(original, d.seiten, pdf)
-            else:
-                pdf_aus_bildern(self.cfg, [s.bild for s in d.seiten], pdf)
-            name = frei(ordner, dateiname(d), vergeben)
+            pdf_aus_seiten(self.cfg, original, d.seiten, pdf)
+            api = self.cfg.paperless_url and self.cfg.paperless_token
+            # a title the person gave is set in Paperless once the file is there: a title that is the file's
+            # name counts as machine-made, and ordnen would write a date in front of it
+            eigen = {"titel": stapel.titel} if stapel.titel and api else {}
+            name = frei(ordner, "Stapel " + stapel.zeit if eigen else stapel.titel or dateiname(d), vergeben)
             if stapel.fuer:
                 os.rename(pdf, os.path.join(ordner, name))
-                stapel.privat.append({"name": name, **pruefsummen(os.path.join(ordner, name))})
+                stapel.privat.append({"name": name, **eigen, **pruefsummen(os.path.join(ordner, name))})
             else:
-                if self.cfg.paperless_url and self.cfg.paperless_token:   # found again by its checksum, to carry its stack (dokumente#15)
-                    stapel.ablage.append({"name": name, "seit": self.now(), **pruefsummen(pdf)})
+                if api:   # found again by its checksum, to carry its stack (dokumente#15)
+                    stapel.ablage.append({"name": name, **eigen, "seit": self.now(), **pruefsummen(pdf)})
                 ablegen(self.cfg, pdf, name)
                 os.unlink(pdf)
             stapel.abgelegt.append(name)
@@ -1914,34 +1976,37 @@ class Dienst:
         if stapel.fuer:
             self.privat_weiter(stapel)   # every upload now; Paperless files them, the loop gives them to the person
         leer = len(seiten) - len(inhalt) - len(trenner) + len(leer_modell)
-        kopf = ("%d Blatt, " % ((len(seiten) + 1) // 2 if self.cfg.duplex else len(seiten))) if stapel.quelle == "scanner" else ("%s: " % stapel.datei)
-        liste = "\n".join("- " + n[:-4] for n in stapel.abgelegt)
+        titel = [kurz(self.dokument(stapel, n)["titel"]) for n in stapel.abgelegt]
+        # bote-notify cuts a message at 1000 characters: the line how to put it right must not be what goes
+        liste = "\n".join(["- " + t for t in titel[:LISTE]] + (["… und %d weitere" % (len(titel) - LISTE)] if len(titel) > LISTE else []))
+        zahl = anzahl(len(docs), "Dokument", "Dokumente")
+        seiten_text = anzahl(len(seiten), "Seite", "Seiten") + (", %d leer entfernt" % leer if leer else "")
         draussen = [e for e in stapel.privat if not e.get("hochgeladen")]
         if not stapel.fuer:
-            text = "Scan fertig: %s%d Seiten, %d leer entfernt, %d Dokumente in Paperless (Tag %s):\n%s" % (
-                kopf, len(seiten), leer, len(docs), self.cfg.tag, liste)
+            text = "Scan fertig: %s in Paperless (%s).\n%s" % (zahl, seiten_text, liste)
         elif not draussen:
-            text = ("Scan fertig: %s%d Seiten, %d leer entfernt, %d Dokumente nur für dich in Paperless (Tag %s):\n%s\n"
-                    "Paperless liest sie gerade ein, dann gehören sie dir. Andere in der Familie sehen sie nicht; wer in Paperless "
-                    "Administrator ist, sieht alle Dokumente." % (kopf, len(seiten), leer, len(docs), self.cfg.tag, liste))
+            text = ("Scan fertig: %s nur für dich in Paperless (%s).\n%s\nAndere in der Familie sehen das nicht; wer in Paperless "
+                    "Administrator ist, sieht alle Dokumente." % (zahl, seiten_text, liste))
         else:
             stapel.spaet = True
-            text = ("Scan gelesen: %s%d Seiten, %d leer entfernt, %d Dokumente nur für dich:\n%s\n"
+            text = ("Scan gelesen: %s nur für dich (%s).\n%s\n"
                     "Paperless antwortet gerade nicht, %d davon sind noch nicht dort. Sie liegen sicher im Archiv und niemand sonst sieht sie; "
                     "ich lege sie ab, sobald Paperless wieder antwortet, und sage dir dann Bescheid."
-                    % (kopf, len(seiten), leer, len(docs), liste, len(draussen)))
+                    % (zahl, seiten_text, liste, len(draussen)))
         if trenner:
             text += "\n" + ("1 Trennblatt erkannt." if len(trenner) == 1 else "%d Trennblätter erkannt." % len(trenner))
         if gewendet:
             text += "\n" + lage(self.cfg.scanner)
         if stapel.pruefen:
             # dokumente#12: say which documents to look at, rather than the person finding out in Paperless
-            text += ("\nBitte in Paperless prüfen, ob richtig getrennt (dort lässt sich ein Dokument teilen oder mit einem anderen "
-                     "zusammenfügen):\n" + "\n".join("- %s: %s" % (n[:-4], g) for n, g in stapel.pruefen.items()))
+            unklar = ["- %s: %s" % (kurz(self.dokument(stapel, n)["titel"]), g) for n, g in stapel.pruefen.items()]
+            text += "\nBitte ansehen, ob richtig getrennt:\n" + "\n".join(unklar[:2] + (["… und %d weitere" % (len(unklar) - 2)] if len(unklar) > 2 else []))
         if hinweis:
             text += "\n" + hinweis
         elif stapel.nachholen:
             text += "\nDas Trennen ist nachgeholt."
+        if self.cfg.paperless_url and self.cfg.paperless_token:
+            text += "\n" + ("Gehört alles zusammen?" if len(docs) > 1 else "Anderer Titel?") + " Antworte: ein Dokument, Titel …"
         stapel.nachholen = {}
         self.ende(stapel, "wartet" if stapel.spaet else "fertig", text, stapel.abgelegt, seiten=len(seiten), leer=leer)
 
@@ -1983,6 +2048,8 @@ class Dienst:
             for zeit in sorted(self.markieren):
                 if zeit in self.markieren:
                     self.haushalt_weiter(self.markieren[zeit])
+            for zeit in sorted(self.umlegen):
+                self.umlegen_weiter(self.umlegen[zeit])
 
     def feld(self, pl):
         """„Stapel“'s id, asked until Paperless has it (laib's template makes it); 0: not there"""
@@ -1995,6 +2062,8 @@ class Dienst:
     def markiere(self, pl, stapel, e, doc):
         """the document carries its stack in Paperless; its id goes into the stack and the status"""
         e["id"] = doc
+        if e.get("titel") and not stapel.fuer:   # the consume folder names it after its file; an upload brings its title
+            pl.anfrage("PATCH", "/api/documents/%d/" % doc, {"title": e["titel"]})
         if self.feld(pl) and not pl.stapel_setzen(doc, self.stapel_feld, stapel.zeit):
             self.protokoll(stapel, "%s (%d) trägt schon einen anderen Stapel, bleibt so" % (e["name"], doc))
 
@@ -2032,7 +2101,7 @@ class Dienst:
                 if not e.get("hochgeladen"):
                     if tag is None:
                         tag = pl.tag(self.cfg.tag)
-                    pl.hochladen(os.path.join(ordner, e["name"]), e["name"], tag)
+                    pl.hochladen(os.path.join(ordner, e["name"]), e["name"], tag, e.get("titel") or "")
                     e.update(hochgeladen=self.now(), grund="")
                     self.protokoll(stapel, "hochgeladen, nur für %s: %s" % (stapel.person, e["name"]))
                     continue   # Paperless reads it first
@@ -2083,8 +2152,310 @@ class Dienst:
         for e in stapel.privat:
             wie = {"übergeben": "gehört jetzt dir", "schon da": "lag schon in Paperless und bleibt, wie es war (vielleicht für alle sichtbar)",
                    "nicht angenommen": "hat Paperless nicht angenommen, meist weil es die Datei schon hat; sie liegt noch im Archiv"}[e["wie"]]
-            zeilen.append("- %s: %s" % (e["name"][:-4], wie))
+            zeilen.append("- %s: %s" % (e.get("titel") or e["name"][:-4], wie))
         melde(self.cfg, stapel.person, "Stapel %s, nur für dich, ist jetzt in Paperless:\n%s" % (stapel.zeit, "\n".join(zeilen)))
+
+    # a stack put right afterwards: its person answers „Scan fertig“ (one document, the split again, another title)
+
+    def wunsch(self, a):
+        """a person's wish for a stack they started, from Homes (dienst.py's POST /stapel): {"ok", "text", …}. The
+        text is the German answer: what is done, what is only under way, or why not. Homes says who the person is,
+        never a text; another person's stack does not exist for them. Nothing here deletes for good."""
+        person, akt, titel = str(a.get("person") or ""), a.get("aktion"), sauber(str(a.get("titel") or ""), 120)
+        if not PERSON.match(person):
+            return nein("Ich weiß nicht, wer das möchte. Es ist nichts geändert.")
+        if akt == "start":
+            return self.bestellen(a, person, titel)
+        if not self.cfg.paperless_url or not self.cfg.paperless_token:
+            return nein("Das geht hier noch nicht: Scannen hat keinen Zugang zu Paperless. Es ist nichts geändert.")
+        with self.lock:
+            stapel, grund = self.letzter(person, str(a.get("zitat") or ""))
+            if not stapel:
+                return nein(grund)
+            pl = Paperless(self.cfg)
+            try:
+                if akt == "letzter":
+                    return self.zeig_letzten(pl, stapel)
+                if stapel.zeit in self.umlegen:
+                    return nein("Daran arbeite ich gerade noch; du bekommst eine Nachricht, sobald es fertig ist. Danach geht die nächste Änderung.")
+                if akt == "zusammen" and len(stapel.abgelegt) > 1:
+                    return self.umlegen_beginnen(pl, stapel, "eins", titel)
+                if akt == "trennen":
+                    return self.umlegen_beginnen(pl, stapel, "getrennt", "")
+                if akt in ("zusammen", "titel"):
+                    return self.umbenennen(pl, stapel, titel, a.get("nummer"))
+            except PaperlessWeg as e:
+                log("Wunsch %s, Stapel %s: %s" % (akt, stapel.zeit, e))
+                return nein("Paperless antwortet gerade nicht. Es ist nichts geändert; versuch es in ein paar Minuten noch einmal.")
+        return nein("Das kann ich mit einem Scan nicht. Ich kann ihn zu einem Dokument machen, wieder trennen oder umbenennen.")
+
+    def bestellen(self, a, person, titel):
+        """a stack to start, as `laib scan start` orders it (a file in auftrag/), with how it is to be split"""
+        ziel = os.path.join(self.cfg.data, "auftrag", "%d.json" % time.time_ns())
+        with open(ziel + ".tmp", "w") as f:
+            json.dump({"aktion": "start", "person": person, "fuer": "person" if a.get("fuer") == "person" else "haushalt",
+                       "wie": "eins" if a.get("wie") == "eins" else "", "titel": titel, "von": "homes"}, f)
+        os.rename(ziel + ".tmp", ziel)
+        return {"ok": True, "text": "Der Scanner startet."}
+
+    def letzter(self, person, zitat=""):
+        """(the person's newest stack that filed something, ""), or (None, why not). With a quoted „Scan fertig“ the
+        stack it was about; one that is gone is said, never another stack changed instead"""
+        eigene = []
+        for pfad in sorted(glob.glob(os.path.join(self.cfg.data, "*", "stapel.json")), reverse=True):
+            try:
+                with open(pfad) as f:
+                    raw = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if raw.get("person") == person and ZEIT.match(raw.get("zeit") or ""):
+                eigene.append(raw)
+        fertig = [r for r in eigene if r.get("abgelegt") and not r.get("phase")]
+        z = eine_zeile(zitat).rstrip("… ")
+        if re.match(r"(Scan (fertig|gelesen)|Jetzt ein Dokument|Wieder \d+ Dokumente)\b", z):
+            fertig = [r for r in fertig if eine_zeile(r.get("meldung")).startswith(z[:300])]
+            if not fertig:
+                return None, "Zu dieser Nachricht habe ich den Scan nicht mehr (ich hebe ihn %d Tage auf). Es ist nichts geändert." % self.cfg.keep_days
+        if fertig:
+            raw = fertig[0]
+            for wo in (self.umlegen, self.uebergabe, self.markieren):   # one object per stack: two would overwrite each other's stapel.json
+                if raw["zeit"] in wo:
+                    return wo[raw["zeit"]], ""
+            return Stapel(**{k: v for k, v in raw.items() if k in Stapel.__dataclass_fields__}), ""
+        if any(r.get("phase") or r.get("nachholen") for r in eigene):
+            return None, "Dein Scan ist noch nicht fertig. Schreib mir das noch einmal, sobald „Scan fertig“ kommt."
+        return None, "Von dir habe ich keinen Scan aus den letzten %d Tagen. Es ist nichts geändert." % self.cfg.keep_days
+
+    def jetzige(self, pl, stapel):
+        """[(its entry, the document as Paperless has it now)] of the stack's documents that are still there and carry
+        this stack: a file Paperless had before, by another stack, is not this stack's to change"""
+        feld, out = self.feld(pl), []
+        for e in stapel.privat + stapel.ablage:
+            d = pl.dokument(e["id"]) if e.get("id") else None
+            traegt = next((c.get("value") for c in (d or {}).get("custom_fields") or [] if c["field"] == feld), None)
+            if d and (traegt == stapel.zeit if feld else e.get("wie") != "schon da"):
+                out.append((e, d))
+        return out
+
+    def link(self, doc):
+        return "%s/documents/%d/details" % (self.cfg.paperless_public_url, doc) if self.cfg.paperless_public_url else ""
+
+    def zeig_letzten(self, pl, stapel):
+        """when, how many pages, which documents, as Paperless names them now; it changes nothing"""
+        plan = self.plan(stapel)
+        seiten = sum(len(d["seiten"]) for d in plan["dokumente"]) if plan else 0
+        jetzt_ = {e["name"]: d for e, d in self.jetzige(pl, stapel)}
+        docs = []
+        for i, n in enumerate(stapel.abgelegt, 1):
+            d = jetzt_.get(n)
+            docs.append({"nummer": i, "titel": (d or {}).get("title") or self.dokument(stapel, n)["titel"], "link": self.link(d["id"]) if d else ""})
+        text = "Letzter Scan: %s%s, %s:\n%s" % (wann(stapel.zeit, self.now()), ", " + anzahl(seiten, "Seite", "Seiten") if seiten else "",
+                                                 anzahl(len(docs), "Dokument", "Dokumente"), "\n".join("%d. %s" % (d["nummer"], d["titel"]) for d in docs))
+        if stapel.zeit in self.umlegen:
+            text += "\nDaran wird gerade etwas geändert; eine Nachricht kommt, sobald es fertig ist."
+        return {"ok": True, "text": text, "stapel": stapel.zeit, "seiten": seiten, "dokumente": docs}
+
+    def umbenennen(self, pl, stapel, titel, nummer=None):
+        """another title for the stack's one document, or for the one of several that nummer names"""
+        namen = stapel.abgelegt
+        if not titel:
+            return nein("Dein letzter Scan ist schon ein Dokument: „%s“. Soll es anders heißen, schreib den Titel dazu." % self.dokument(stapel, namen[0])["titel"]
+                        if len(namen) == 1 else "Wie soll es heißen? Der Titel fehlt. Es ist nichts geändert.")
+        i = int(nummer) if str(nummer or "").isdigit() else 1 if len(namen) == 1 else 0
+        if not 1 <= i <= len(namen):
+            return nein("Dein letzter Scan hat %d Dokumente. Welches soll so heißen?\n%s" % (
+                len(namen), "\n".join("%d. %s" % (k, self.dokument(stapel, n)["titel"]) for k, n in enumerate(namen, 1))))
+        if offen(stapel) or offen(stapel, "ablage"):
+            return nein("Paperless liest deinen Scan gerade noch ein. Schreib mir das in ein paar Minuten noch einmal.")
+        e, d = next(((e, d) for e, d in self.jetzige(pl, stapel) if e["name"] == namen[i - 1]), (None, None))
+        if not d:
+            return nein("Das Dokument gibt es in Paperless nicht mehr. Es ist nichts geändert.")
+        pl.anfrage("PATCH", "/api/documents/%d/" % d["id"], {"title": titel})
+        e["titel"] = titel
+        self.protokoll(stapel, "umbenannt: %s (%d)" % (e["name"], d["id"]))
+        self.speichern(stapel)
+        self.ids_zeigen(stapel)
+        self.zeige()
+        return {"ok": True, "text": ("Heißt jetzt „%s“.\n%s" % (titel, self.link(d["id"]))).strip()}
+
+    def plan(self, stapel):
+        """plan.json, the split as it was made: a change afterwards leaves it"""
+        try:
+            with open(os.path.join(self.ordner(stapel), "plan.json")) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def umlegen_beginnen(self, pl, stapel, wie, titel):
+        """notes the change and answers that it is under way; umlegen_weiter does it, in steps a restart takes up again"""
+        plan = self.plan(stapel)
+        if not plan or not plan.get("dokumente"):
+            return nein("Die gescannten Seiten sind nicht mehr da. Es ist nichts geändert; in Paperless lassen sich Dokumente von Hand zusammenfügen.")
+        if wie == "getrennt" and (stapel.umgelegt != "eins" or len(plan["dokumente"]) < 2):
+            return nein("Dein letzter Scan ist nicht aus mehreren Dokumenten zusammengelegt, da gibt es nichts wieder zu trennen. Es ist nichts geändert.")
+        if wie == "eins":
+            erster = next((d["title"] for _, d in self.jetzige(pl, stapel) if d.get("title")), "") or plan["dokumente"][0]["name"]
+            neu = [{"name": "Stapel %s.pdf" % stapel.zeit, "titel": titel or erster, "seiten": [n for d in plan["dokumente"] for n in d["seiten"]]}]
+        else:
+            vergeben = set()
+            neu = [{"name": frei("", d["name"], vergeben), "seiten": d["seiten"]} for d in plan["dokumente"]]
+        stapel.umlegen = {"wie": wie, "seit": self.now(), "neu": neu}
+        self.umlegen[stapel.zeit] = stapel
+        self.speichern(stapel)
+        self.protokoll(stapel, "umlegen: %s, %d → %d Dokumente" % (wie, len(stapel.abgelegt), len(neu)))
+        was = "wird ein Dokument mit %s: „%s“" % (anzahl(len(neu[0]["seiten"]), "Seite", "Seiten"), neu[0]["titel"]) if wie == "eins" else "werden wieder %d Dokumente" % len(neu)
+        return {"ok": True, "laeuft": True, "text": "Ich fange an, fertig ist es noch nicht: Aus deinem Scan (%s) %s. Du bekommst hier eine Nachricht, sobald "
+                                                    "es in Paperless liegt; das dauert ein paar Minuten." % (wann(stapel.zeit, self.now()), was)}
+
+    def umlegen_weiter(self, stapel):
+        """one step on: the new documents uploaded, found again by their checksum, given what the old ones had, and only
+        then the old ones into Paperless' trash. Paperless away is waited out; nothing is given up half done: until
+        every new document is there, the old ones stay as they are"""
+        u, pl = stapel.umlegen, Paperless(self.cfg)
+        try:
+            if offen(stapel) or offen(stapel, "ablage"):
+                return   # Paperless is still reading the stack's own documents
+            if not all(e.get("gegeben") for e in u["neu"]) and self.now() - u["seit"] > EIN_TAG:
+                return self.umlegen_schief(pl, stapel)
+            if not self.umlegen_ablegen(pl, stapel):
+                return
+            alt = self.jetzige(pl, stapel)
+            for e in u["neu"]:
+                if not e.get("gegeben"):
+                    self.erben(pl, stapel, e, [d for _, d in alt], u["wie"] == "eins")
+                    e["gegeben"] = True
+                    self.speichern(stapel)
+            for _, d in alt:
+                self.wegwerfen(pl, d)
+            u["versuche"] = u.get("versuche", 0) + 1
+            rest = [d for _, d in self.jetzige(pl, stapel)]
+            if not rest or u["versuche"] >= UMLEGEN_VERSUCHE:
+                self.umlegen_fertig(pl, stapel, rest)
+        except PaperlessWeg as ex:
+            log("umlegen, Stapel %s: %s" % (stapel.zeit, ex))
+        except Exception:   # the archive's pages unreadable: said, and the old documents are untouched
+            log(traceback.format_exc())
+            if not all(e.get("gegeben") for e in u["neu"]):
+                self.umlegen_schief(pl, stapel)
+        finally:
+            self.speichern(stapel)
+
+    def umlegen_ablegen(self, pl, stapel):
+        """the new documents into Paperless; True once it has every one"""
+        u, plan, tag = stapel.umlegen, None, None
+        alt = {e.get("id") for e in stapel.privat + stapel.ablage}
+        for e in u["neu"]:
+            if not e.get("hochgeladen"):
+                plan = plan or self.plan(stapel)
+                seiten = {s["nr"]: Seite(**s) for s in plan["seiten"]}
+                original = next(iter(glob.glob(os.path.join(self.ordner(stapel), "original.*"))), "")
+                pdf = os.path.join(self.ordner(stapel), "umlegen.pdf")
+                pdf_aus_seiten(self.cfg, original, [seiten[n] for n in e["seiten"]], pdf)
+                tag = tag or pl.tag(self.cfg.tag)
+                e.update(pruefsummen(pdf))
+                pl.hochladen(pdf, e["name"], tag, e.get("titel") or "")
+                os.unlink(pdf)
+                e["hochgeladen"] = self.now()
+                self.speichern(stapel)
+            elif not e.get("id"):
+                e["id"] = next((d for d, _ in pl.mit_pruefsumme(e) if d not in alt), None)
+                if not e["id"] and self.now() - e["hochgeladen"] > NICHT_ANGENOMMEN:
+                    self.umlegen_schief(pl, stapel)
+                    return False
+        return all(e.get("id") for e in u["neu"])
+
+    def erben(self, pl, stapel, e, alt, eins):
+        """a new document takes over from the ones it replaces whose it is, never wider than the narrowest of them:
+        the household's only when all were; one person's when one of them was; of two persons the starter's, else
+        Dokumente's own, for its sorting to decide. One document of all also takes the tags, the first date,
+        sender and type and each field's first value; several are read again as after a scan."""
+        ich, wem, tags = pl.benutzer(self.cfg.paperless_user), pl.benutzer(stapel.person), pl.tags()
+        doc = pl.dokument(e["id"])
+        if not doc:
+            raise PaperlessWeg("das neue Dokument %d ist nicht zu sehen" % e["id"])
+        if doc.get("owner") not in (None, ich):
+            return   # given just before a restart
+        besitzer = {d.get("owner") for d in alt}
+        personen = besitzer - {None, ich}
+        ziel = (wem if stapel.fuer and wem else next(iter(personen)) if len(personen) == 1 else wem if wem in personen
+                else None if besitzer == {None} else ich)
+        haushalt, eingang = tags.get("haushalt"), tags.get("eingang")
+        nicht = {tags.get(n) for n in ("prüfen", "doppelt", PAPIERKORB.casefold())} | ({eingang} if ziel != ich else set()) | ({haushalt} if ziel is not None else set())
+        behalten = set(doc.get("tags") or []) | ({eingang} - {None} if ziel == ich else set())
+        rechte = {}
+        for k in ("view", "change"):
+            wer_ = [((d.get("permissions") or {}).get(k) or {}) for d in alt]
+            je = {x: set.intersection(*[set(w.get(x) or []) for w in wer_]) if wer_ else set() for x in ("users", "groups")}
+            rechte[k] = {"users": sorted((je["users"] | {ich}) - {ziel}), "groups": sorted(je["groups"])} if ziel is not None else {"users": [], "groups": []}
+        body, felder = {"owner": ziel, "set_permissions": rechte}, {}
+        if eins:
+            behalten |= {t for d in alt for t in d.get("tags") or []}
+            for k in ("created", "correspondent", "document_type"):
+                wert = next((d[k] for d in alt if d.get(k)), None)
+                if wert:
+                    body[k] = wert
+            for d in alt:
+                for c in d.get("custom_fields") or []:
+                    if felder.get(c["field"]) in (None, "", []):
+                        felder[c["field"]] = c.get("value")
+        if self.feld(pl):
+            felder[self.feld(pl)] = stapel.zeit
+        body.update(tags=sorted(behalten - nicht), custom_fields=[{"field": f, "value": v} for f, v in felder.items()])
+        pl.anfrage("PATCH", "/api/documents/%d/" % e["id"], body)
+
+    def wegwerfen(self, pl, d):
+        """one replaced document into Paperless' trash, where it can be fetched back: Dokumente deletes only what is
+        its own or nobody's; for a person's own laib's workflow does it, on the tag PAPIERKORB"""
+        try:
+            if d.get("owner") in (None, pl.benutzer(self.cfg.paperless_user)):
+                pl.anfrage("DELETE", "/api/documents/%d/" % d["id"])
+            elif pl.tags().get(PAPIERKORB.casefold()):
+                pl.anfrage("PATCH", "/api/documents/%d/" % d["id"], {"tags": sorted(set(d.get("tags") or []) | {pl.tags()[PAPIERKORB.casefold()]})})
+        except PaperlessWeg as e:
+            if e.code not in (403, 404):
+                raise
+
+    def umlegen_fertig(self, pl, stapel, rest):
+        """the stack is its new documents now; the one message with what was really done"""
+        u, zahl = stapel.umlegen, len(stapel.abgelegt)
+        for d in rest:   # they stayed: marked as doppelt.py marks a person's duplicate, for them to delete
+            if pl.dokument(d["id"]):
+                pl.anfrage("PATCH", "/api/documents/%d/" % d["id"], {"tags": sorted(set(d.get("tags") or []) | {pl.tag("Doppelt")})})
+        neu = [{k: v for k, v in e.items() if k not in ("gegeben", "seiten")} | {"fertig": True, "wie": "abgelegt"} for e in u["neu"]]
+        stapel.privat, stapel.ablage = (neu, []) if stapel.fuer else ([], neu)
+        stapel.abgelegt, stapel.pruefen, stapel.umgelegt = [e["name"] for e in neu], {}, "eins" if u["wie"] == "eins" else ""
+        if u["wie"] == "eins":
+            text = "Jetzt ein Dokument mit %s: „%s“" % (anzahl(len(u["neu"][0]["seiten"]), "Seite", "Seiten"), neu[0]["titel"])
+            text += "\n" + self.link(neu[0]["id"]) if self.link(neu[0]["id"]) else ""
+        else:
+            text = "Wieder %d Dokumente in Paperless:\n%s" % (len(neu), "\n".join("- " + kurz(e["name"][:-4]) for e in neu[:LISTE]))
+        if rest:
+            text += "\n%s noch da: in Paperless den Tag „Doppelt“ öffnen und löschen." % ("Ein altes ist" if len(rest) == 1 else "%d alte sind" % len(rest))
+        else:
+            text += "\nWas vorher da war, liegt im Papierkorb von Paperless."
+        if u["wie"] == "eins" and zahl > 1:
+            text += " Doch nicht? Antworte: wieder trennen"
+        self.umlegen_ende(stapel, text)
+
+    def umlegen_schief(self, pl, stapel):
+        """it did not work out: what is new goes again, what was there stays"""
+        for e in stapel.umlegen["neu"]:
+            d = pl.dokument(e["id"]) if e.get("id") else None
+            if d:
+                self.wegwerfen(pl, d)
+        self.umlegen_ende(stapel, "Das hat nicht geklappt. Deine Dokumente vom Scan (%s) sind da, wie sie waren. "
+                                  "Versuch es später noch einmal." % wann(stapel.zeit, self.now()))
+
+    def umlegen_ende(self, stapel, text):
+        stapel.umlegen, stapel.meldung = {}, text
+        self.umlegen.pop(stapel.zeit, None)
+        self.speichern(stapel)
+        self.protokoll(stapel, text.splitlines()[0])
+        for l in self.letzte:
+            if l.get("stapel") == stapel.zeit:
+                l["dokumente"] = [self.dokument(stapel, n) for n in stapel.abgelegt]
+        self.zeige()
+        melde(self.cfg, stapel.person, text)
 
     def nachholen_pruefen(self):
         """the next split to redo (#831): after its wait, once the model answers; after a day, unsorted"""
@@ -2114,7 +2485,7 @@ class Dienst:
         for pfad in glob.glob(os.path.join(self.cfg.data, "*")):
             zeit = os.path.basename(pfad)
             if (not ZEIT.match(zeit) or (self.offen and self.offen.zeit == zeit) or self.status.get("stapel") == zeit
-                    or zeit in self.nachholen or zeit in self.uebergabe or zeit in self.markieren
+                    or zeit in self.nachholen or zeit in self.uebergabe or zeit in self.markieren or zeit in self.umlegen
                     or any(st.zeit == zeit for st in self.reihe) or (self.in_arbeit and self.in_arbeit.zeit == zeit)):
                 continue
             try:

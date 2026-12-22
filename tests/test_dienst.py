@@ -131,6 +131,43 @@ class Hook(Basis):
     def test_no_webhook_token_no_listener(self):
         self.assertIsNone(dienst.lausche(dienst.Auswertung(self.env), self.env))
 
+    def test_homes_alone_hands_on_a_persons_wish_for_their_stack(self):
+        class Scan:
+            umlegen, gefragt = {}, []
+
+            def wunsch(self, a):
+                self.gefragt.append(a)
+                return {"ok": True, "text": "Letzter Scan: heute"}
+        a = dienst.Auswertung(self.env, Scan())
+        srv = dienst.lausche(a, {**self.env, "DOKUMENTE_WEBHOOK_TOKEN": "wt", "HAUSHALT_TOKEN": "ht", "DOKUMENTE_LISTEN": "127.0.0.1:0"})
+        self.addCleanup(srv.shutdown)
+
+        def frage(bearer, body):
+            r = urllib.request.Request("http://127.0.0.1:%d/stapel" % srv.server_port, data=body, method="POST",
+                                       headers={"X-Dokumente-Token": "wt", **({"Authorization": bearer} if bearer is not None else {})})
+            try:
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                return e.code, None
+        body = json.dumps({"person": "papa", "aktion": "letzter"}).encode()
+        for falsch in (None, "", "Bearer ", "Bearer wt", "ht"):
+            self.assertEqual(frage(falsch, body)[0], 401, falsch)
+        self.assertEqual(frage("Bearer ht", b"[1]")[0], 400)
+        self.assertEqual(Scan.gefragt, [])
+        self.assertEqual(frage("Bearer ht", body), (200, {"ok": True, "text": "Letzter Scan: heute"}))
+        self.assertEqual(Scan.gefragt, [{"person": "papa", "aktion": "letzter"}])
+
+    def test_no_run_while_a_stack_is_put_together(self):
+        """doppelt.py would find the old documents' pages in the joined one, and trash what is being made"""
+        class Scan:
+            umlegen = {"2024-03-02T10-00-00": object()}
+        a = dienst.Auswertung(self.env, Scan())
+        a.neu()
+        self.assertEqual(a.faellig(time.monotonic() + 9999, 99999), "")
+        Scan.umlegen = {}
+        self.assertEqual(a.faellig(time.monotonic() + 9999, 0), "neue Dokumente", "the hook was not forgotten")
+
 
 class Lauf(Basis):
     def test_hourly_without_a_hook(self):
