@@ -217,7 +217,7 @@ them), another person's (`fremd`) or gone (`weg`), at most ten minutes; then
 it says which are not to be seen yet (`wartet`: still Dokumente's, not
 sorted). Up to three documents carry a link each, more one link to
 Paperless' list of the stack (the field `Stapel`), whatever date is on them.
-Homes' status says `fertig` at once, as before.
+The status says `fertig` at once.
 
 **Titles a person would search for.** The model is asked for what a paper is
 about in everyday words and what it is („Kfz-Versicherung Antrag“), never a
@@ -261,6 +261,16 @@ with the stack's first `scannt`, before the scanner runs), plus
 `doppelt_zum_loeschen`, `doppelt_pruefen`); its findings (a household correspondent left without
 documents, yellow; and the watch's, below) are also in the status's
 top-level `findings`.
+
+**The log and the status name no letter.** Both are read by every agent of the
+box: the log is the container's journal, the status `laib-status.json`. So
+they carry ids (`#641`), kinds, counts and an error's class (`dienst.py`
+drops any helper line that is not a sentence of its own, and of a traceback
+keeps where and which class); no title, sender, contact, file name or text. A
+stack's documents are `{"id"?, "pruefen"?, "paperless"?}`; titles are in the
+person's message, in the stack's own folder, and in the answer to Homes for
+the person who started it. Run by hand, `ordnen.py`'s one-time commands and
+the two `kontakte_*.py` still print what they would change, for who runs them.
 
 **Nothing hangs unseen** (owner, 2026-11-08: „Es muss auf jeden Fall auffallen
 und gelöst werden“; `ordnen --neue` had said „noch nicht eingerichtet“ on

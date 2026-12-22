@@ -254,7 +254,18 @@ class Lauf(unittest.TestCase):
                "HAUSHALT_URL": (homes.url + "/mcp/haushalt") if homes else "", "HAUSHALT_TOKEN": "homestoken" if homes else "",
                "VERTRAEGE_FILE": self.record, "HEUTE": heute, **extra}
         # as dienst.py starts it: the script by its path (it finds ordnen/firmen.py from there)
-        return subprocess.run([sys.executable, "-B", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([sys.executable, "-B", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=60)
+        # every run of these tests: the log, which every agent of the box reads, names no title and no sender
+        # („meldung“ is the owner's message, dienst.py never logs it)
+        zeilen = "\n".join(z for z in r.stdout.splitlines() if not z.startswith("meldung "))
+        for wort in [d.get("title") for d in paperless.docs] + [c["name"] for c in paperless.correspondents] + self.absender_namen(homes):
+            if wort and " " in wort:   # „Mitteilung“ alone is a kind too
+                self.assertNotIn(wort, zeilen)
+        return r
+
+    def absender_namen(self, homes):
+        """the firms sent to Homes, from the letters' text"""
+        return [k.get("firma") for k in homes.kontakte()] if homes else []
 
 
 class Vertraege(Lauf):
@@ -395,7 +406,7 @@ class Vertraege(Lauf):
         r = self.run_job(p, homes=h, ai="false")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([x["wann"] for x in h.reminders()], ["2026-10-26"], "17.11. − 28 Tage is past: today")
-        self.assertIn("rechtzeitig", r.stdout, "a notice period it cannot read is said, not guessed")
+        self.assertIn("#3: die Kündigungsfrist nennt keine Zeit", r.stdout, "a notice period it cannot read is said, not guessed")
 
     def test_without_homes_no_reminder_and_it_says_so(self):
         p = Paperless([vertrag(fields={F["Kündigungsfrist"]: "3 Monate", F["Nächster Kündigungstermin"]: "2027-03-31"})])
@@ -951,7 +962,7 @@ class Kontakte(Lauf):
         h.ohne_kontakte = True
         r = self.run_job(p, m, homes=h)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("kontakt_ergaenzen", r.stdout, "it says why")
+        self.assertIn("Homes nimmt keine Kontakte (Fehler", r.stdout, "it says so")
         self.assertEqual(len(h.kontakte()), 1, "the first refusal stops the run's sending")
         self.assertIn("offen", self.rec()["kontakte"]["1"], "kept, never re-asked")
         self.run_job(p, m, homes=h)
@@ -966,7 +977,7 @@ class Kontakte(Lauf):
         p, h = Paperless([rechnung(text=MALER_KONTAKT)]), Homes(kontakt=lambda a: (True, "firma fehlt"))
         r = self.run_job(p, Model(KONTAKT_ANTWORT), homes=h)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("firma fehlt", r.stdout)
+        self.assertIn("#1: Homes nimmt den Kontakt nicht", r.stdout, "why is in the record")
         self.run_job(p, Model(KONTAKT_ANTWORT), homes=h)
         self.assertEqual(len(h.kontakte()), 1, "at most once per document")
         self.assertIn("firma fehlt", self.rec()["kontakte"]["1"]["fehler"])
@@ -1020,6 +1031,8 @@ class Korrespondenten(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.record = os.path.join(self.tmp, "laib-vertraege.json")
+
+    absender_namen = Lauf.absender_namen
 
     def run_job(self, p, **extra):
         return Vertraege.run_job(self, p, ai="false", **extra)
@@ -1077,7 +1090,7 @@ class Korrespondenten(unittest.TestCase):
         self.assertEqual(leer, ["Erika Mustermann", "Familie Mustermann"],
                          "household correspondents without documents, for the owner to delete: Paperless marks none as the AI's")
         self.assertNotIn("Mustermann, Erika", leer, "one with no document before is not the pass's doing")
-        self.assertIn("Familie Mustermann", r.stdout)
+        self.assertIn("2 Absender aus dem Haushalt ohne Dokumente", r.stdout)
         self.assertFalse([c for c in p.calls if c[0] == "DELETE"])
 
     def test_without_the_users_api_the_pass_says_so_and_the_rest_runs(self):

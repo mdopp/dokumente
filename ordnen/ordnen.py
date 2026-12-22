@@ -825,12 +825,12 @@ class Ordnung:
             return c
         try:
             c = self._neu("/api/correspondents/", {"name": name, "matching_algorithm": 0, "owner": None}, self.korr)
-            self.log("ordnen: Korrespondent „%s“ angelegt" % name)
+            self.log("ordnen: Korrespondent angelegt (%s)" % (c or {}).get("id"))
             return c
         except urllib.error.HTTPError as e:
             if e.code != 403:
                 raise
-            self.log("ordnen: Korrespondent „%s“ fehlt, Paperless lässt ihn nicht anlegen (403)" % name)
+            self.log("ordnen: ein Korrespondent fehlt, Paperless lässt ihn nicht anlegen (403)")
             return None
 
     def bereich_tags(self):
@@ -1259,7 +1259,7 @@ def fragen(api, o, docs, rec, personen, haushalt, frist, log=print, ask=modell, 
         try:
             a = ask(frage(d, typen, sorted(personen), haushalt, namen))
         except (OSError, ValueError, KeyError, IndexError) as e:
-            log("ordnen: das Modell antwortet nicht (%s), der nächste Lauf fragt wieder" % e)
+            log("ordnen: das Modell antwortet nicht (%s), der nächste Lauf fragt wieder" % fehlerart(e))
             rec["modell_weg"] = True
             speichern()
             return False
@@ -1373,7 +1373,7 @@ def adressbuch(frag=None, log=print):
             res = (frag or homes)(werkzeug)
             out += [n for k in (res.get("kontakte") or []) for n in (k.get("name"), k.get("org")) if isinstance(n, str) and n.strip()]
         except (OSError, ValueError, AttributeError) as x:
-            log("ordnen: Homes nennt %s nicht (%s): die Namen der Absender nur aus Paperless" % (werkzeug, x))
+            log("ordnen: Homes nennt %s nicht (%s): die Namen der Absender nur aus Paperless" % (werkzeug, fehlerart(x)))
     return out
 
 
@@ -1497,7 +1497,7 @@ def einordnen(api, o, docs, rec, seen, erlaubt, personen, haushalt, fach, log):
             api("PATCH", "/api/documents/%d/" % d["id"], body)
             n += 1
             notiz(api, d["id"], was, plan)
-            log("ordnen: %s (%d): %s" % (d.get("title"), d["id"], ", ".join(sorted(was))))
+            log("ordnen: #%d: %s" % (d["id"], ", ".join(sorted(was))))
         seen[str(d["id"])] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         # whose it is, for zuteilen.py (laib DATA.md gap 6): the household's, or the person the model named
         rec.setdefault("zuteilung", {})[str(d["id"])] = {"haushalt": haushaltsdokument(plan), "person": plan.get("person"),
@@ -1549,6 +1549,11 @@ def gestaut(doc, jetzt=None):
     if t.tzinfo is None:
         t = t.replace(tzinfo=timezone.utc)
     return ((jetzt or time.time()) - t.timestamp()) > STAU_H * 3600
+
+
+def fehlerart(x):
+    """an error for the log: its class and code, never its text, which may quote a document or a contact"""
+    return " ".join(str(t) for t in (type(x).__name__, getattr(x, "code", None)) if t)
 
 
 def haengt(was, detail, fix, einzelheiten=""):
@@ -1735,7 +1740,7 @@ def main(argv=None):
         print("ordnen: fertig", flush=True)
         return 0
     except (OSError, ValueError) as e:   # Paperless away: said, and the next run tries again
-        print("ordnen: abgebrochen: %s" % e, flush=True)
+        print("ordnen: abgebrochen: %s" % fehlerart(e), flush=True)
         if args.neue:
             zugang_haengt(e)
         return 0 if args.neue or args.hintergrund else 2

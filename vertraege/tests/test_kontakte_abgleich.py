@@ -59,14 +59,14 @@ class Abgleich(t.Lauf):
         h, r = self.lauf("Union Krankenversicherung Aktiengesellschaft", [("Union Krankenversicherung AG",)])
         self.assertEqual([k["firma"] for k in h.kontakte()], ["Union Krankenversicherung AG"], "the card's own name: Homes finds it")
         self.assertEqual(self.rec()["kontakte"]["1"]["als"], "Union Krankenversicherung AG")
-        self.assertIn("ist „Union Krankenversicherung AG“ im Adressbuch", r.stdout)
+        self.assertIn("#1: der Absender steht unter anderem Namen im Adressbuch", r.stdout)
 
     def test_an_alias_is_the_card_there_and_a_new_card_takes_the_fuller_name(self):
         h, _ = self.lauf("Deutsche Krankenversicherung", [("DKV Deutsche Krankenversicherung AG",)])
         self.assertEqual(h.kontakte()[0]["firma"], "DKV Deutsche Krankenversicherung AG")
         h, r = self.lauf("LBS Norddeutsche Landesbausparkasse Berlin - Hannover")
         self.assertEqual(h.kontakte()[0]["firma"], "LBS Landesbausparkasse NordWest", "nothing there: made under ALIASE's name")
-        self.assertIn("kommt als „LBS Landesbausparkasse NordWest“ ins Adressbuch", r.stdout)
+        self.assertIn("#1: der Absender kommt unter seinem vollen Namen ins Adressbuch", r.stdout)
 
     def test_a_life_insurer_is_not_the_property_insurer_of_the_same_group(self):
         h, _ = self.lauf("Allianz Lebensversicherungs-AG", [("Allianz Versicherungs-AG",), ("Allianz",)])
@@ -180,7 +180,7 @@ class Briefe(t.Lauf):
                                          "anschrift": {"strasse": "Hafenstraße 12", "plz": "49090", "ort": "Osnabrück"}}],
                          "only what the card lacks, under its own name")
         self.assertEqual(self.rec()["kontakte"]["5"]["fuer"], WIENK)
-        self.assertIn("weil „%s“ im Adressbuch Telefon und Anschrift fehlt" % WIENK, r.stdout)
+        self.assertIn("#5: Absender gelesen, weil im Adressbuch Telefon und Anschrift fehlt", r.stdout)
         h.karten = [karte("w1", WIENK, telefon=["0541 123456"], anschrift=[{"strasse": "Hafenstraße 12", "plz": "49090", "ort": "Osnabrück"}])]
         r = self.run_job(p, m, homes=h)
         self.assertEqual(r.returncode, 0, r.stderr)

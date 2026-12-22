@@ -646,7 +646,7 @@ def textschicht(api, rec, heute, prüfen_tag):
             markieren(api, d["id"], "Auch neu erkannt ist der Text dieses Dokuments kaum lesbar (laib). Bitte das Original neu scannen "
                       "und hochladen, gerade und mit mindestens 300 dpi; dann dieses Dokument löschen.", prüfen_tag)
             texte[str(d["id"])] = {**e, "text": sha, "gemeldet": True}
-            print("vertraege: %s (%d): auch neu erkannt Buchstabensalat, prüfen" % (d.get("title"), d["id"]))
+            print("vertraege: #%d: auch neu erkannt Buchstabensalat, prüfen" % d["id"])
         elif len(neu) < OCR_PRO_LAUF:
             neu.append(d["id"])
             texte[str(d["id"])] = {"text": sha, "lesbar": False, "anteil": round(urteil[1], 2), "neu": heute.isoformat()}
@@ -738,14 +738,21 @@ def absender(api, rec, tags, personen):
             "diesem Dokument wohl der Empfänger. War er richtig, ihn wieder eintragen und den Tag „%s“ setzen, dann bleibt er."
             % (eigen[c], next((t["name"] for t in tags if t["id"] == tag[0]), BEHALTEN))})
         k["geleert"] = sorted(set(k["geleert"]) | {c})
-        print("vertraege: %s (%d): Absender „%s“ gehört zum Haushalt, entfernt" % (d.get("title"), d["id"], eigen[c]))
+        print("vertraege: #%d: der Absender gehört zum Haushalt, entfernt" % d["id"])
     leer = sorted(c["name"] for c in api.all("/api/correspondents/") if c["id"] in eigen and c["id"] in k["geleert"]
                   and not c.get("document_count")) if k["geleert"] else []
     if leer != k["leer"]:
-        for n in sorted(set(leer) - set(k["leer"])):
-            print("vertraege: Absender „%s“ gehört zum Haushalt und hat keine Dokumente mehr: in Paperless löschen, "
-                  "wenn ihn niemand braucht" % n)
+        print("vertraege: %d Absender aus dem Haushalt ohne Dokumente: in Paperless löschen, wenn sie niemand braucht" % len(leer))
         k["leer"] = leer
+
+
+# what the log may name of Homes' answer; anything else is a text that may name the firm
+KONTAKT_STATUS = ("angelegt", "ergaenzt", "vorhanden", "abweichend", "abgelehnt", "unveraendert")
+
+
+def fehlerart(x):
+    """an error for the log: its class and code, never its text, which may quote a document or a contact"""
+    return " ".join(str(t) for t in (type(x).__name__, getattr(x, "code", None)) if t)
 
 
 def werkzeug(name, arguments):
@@ -762,7 +769,7 @@ def erinnern(text, wann):
     res = werkzeug("erinnerung_anlegen", {"text": text, "wann": wann})
     out = res.get("result") or {}
     if res.get("error") or out.get("isError"):
-        print("vertraege: Homes nimmt die Erinnerung nicht:", (res.get("error") or {}).get("message") or out.get("content"))
+        print("vertraege: Homes nimmt die Erinnerung nicht (%s)" % ("Fehler" if res.get("error") else "abgelehnt"))
         return False
     return True
 
@@ -847,31 +854,31 @@ def kontakte(api, rec, prüfen_tag):
             name, grund = im_adressbuch(args, suche)
             if name == "":
                 rec["kontakte"][k] = {"status": "mehrdeutig", "kandidaten": grund, "am": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-                print("vertraege: Dokument %s: „%s“ passt zu mehreren Kontakten (%s): nichts geschrieben, bitte im Adressbuch "
-                      "zusammenführen" % (k, args["firma"], ", ".join(grund)))
+                print("vertraege: #%s: der Absender passt zu mehreren Kontakten (%d): nichts geschrieben, bitte im Adressbuch "
+                      "zusammenführen" % (k, len(grund)))
                 continue
             if name is None:   # none: a new card, under the fuller name ALIASE gives, its OCR put right
                 neu = firmen.kanonisch(grund or args["firma"]) or grund or args["firma"]
                 if neu != args["firma"]:
-                    print("vertraege: Dokument %s: „%s“ kommt als „%s“ ins Adressbuch" % (k, args["firma"], neu))
+                    print("vertraege: #%s: der Absender kommt unter seinem vollen Namen ins Adressbuch" % k)
                 args["firma"] = neu
             elif name != args["firma"]:
-                print("vertraege: Dokument %s: „%s“ ist „%s“ im Adressbuch (%s)" % (
-                    k, args["firma"], name, ", ".join(GRUND.get(g, g) for g in grund.split(", "))))
+                print("vertraege: #%s: der Absender steht unter anderem Namen im Adressbuch (%s)" % (
+                    k, ", ".join(GRUND.get(g, "andere Schreibweise") for g in grund.split(", "))))
                 args["firma"] = name
             res = werkzeug("kontakt_ergaenzen", args)
         except (OSError, ValueError) as x:
-            print("vertraege: Homes antwortet nicht (%s), Kontakte im nächsten Lauf" % x)
+            print("vertraege: Homes antwortet nicht (%s), Kontakte im nächsten Lauf" % fehlerart(x))
             return
         if res.get("error"):   # a Homes before kontakt_ergaenzen, or without the address book
-            print("vertraege: Homes nimmt keine Kontakte (%s), der nächste Lauf versucht es wieder" % res["error"].get("message"))
+            print("vertraege: Homes nimmt keine Kontakte (Fehler %s), der nächste Lauf versucht es wieder" % res["error"].get("code"))
             return
         out, am = res.get("result") or {}, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         text = str(((out.get("content") or [{}])[0]).get("text") or "")
         firma = e["offen"]["firma"]
         if out.get("isError"):
             rec["kontakte"][k] = {"fehler": text[:300], "am": am}
-            print("vertraege: Dokument %s: Homes nimmt den Kontakt „%s“ nicht: %s" % (k, firma, text))
+            print("vertraege: #%s: Homes nimmt den Kontakt nicht (warum, steht in laib-vertraege.json)" % k)
             continue
         try:
             a = json.loads(text.rsplit("\n", 1)[1])
@@ -884,7 +891,7 @@ def kontakte(api, rec, prüfen_tag):
         if a.get("status") == "angelegt":
             gesucht.clear()   # the next document of this firm finds the new card
         LAUF["kontakte"] += a.get("status") != "unveraendert"
-        print("vertraege: Dokument %s: Kontakt „%s“ %s" % (k, firma, a.get("status") or text.split("\n")[0]))
+        print("vertraege: #%s: Kontakt %s" % (k, a.get("status") if a.get("status") in KONTAKT_STATUS else "ohne Antwort"))
         if felder.get("iban") == "abweichend":   # the fake-invoice trick: a known firm with a new account
             try:
                 markieren(api, int(k), "Die IBAN %s in diesem Dokument ist nicht die, die im Adressbuch für „%s“ steht (laib): %s. "
@@ -892,7 +899,7 @@ def kontakte(api, rec, prüfen_tag):
                           "Betrugsversuch sein." % (e["offen"].get("iban"), firma, (a.get("gruende") or {}).get("iban") or "Homes nennt keinen Grund"),
                           prüfen_tag)
             except urllib.error.HTTPError as x:
-                print("vertraege: Dokument %s: IBAN abweichend, aber nicht markiert (%d)" % (k, x.code))
+                print("vertraege: #%s: IBAN abweichend, aber nicht markiert (%d)" % (k, x.code))
 
 
 def firmenkarten():
@@ -926,7 +933,7 @@ def briefe(api, rec, gelesen, schon, salat, personen, mails, namen):
     try:
         karten = [k for k in firmenkarten() if not k.get("von_hand") and ohne_nummer(k)]
     except (OSError, ValueError) as x:
-        print("vertraege: Homes nennt seine Firmenkontakte nicht (%s): im nächsten Lauf" % x)
+        print("vertraege: Homes nennt seine Firmenkontakte nicht (%s): im nächsten Lauf" % fehlerart(x))
         return gelesen
     if not karten:
         return gelesen
@@ -953,7 +960,7 @@ def briefe(api, rec, gelesen, schon, salat, personen, mails, namen):
         try:
             antwort = modell(frage(d["content"], dict(KONTAKT), "den Absender"))
         except (OSError, ValueError, KeyError, IndexError) as e:
-            print("vertraege: das Modell antwortet nicht (%s), der nächste Lauf fragt wieder" % e)
+            print("vertraege: das Modell antwortet nicht (%s), der nächste Lauf fragt wieder" % fehlerart(e))
             LAUF["modell_weg"] = True
             break
         gelesen, n = gelesen + 1, n + 1
@@ -962,7 +969,7 @@ def briefe(api, rec, gelesen, schon, salat, personen, mails, namen):
         fehlt = " und ".join(w for w, ja in (("Telefon", not k.get("telefon")), ("Anschrift", not hat_anschrift(k))) if ja)
         if args and not firmen.derselbe(args["firma"], k["name"]):
             gefragt[str(d["id"])] = {"status": "anderer Absender", "firma": args["firma"], "am": am, "fuer": k["name"]}
-            print("vertraege: %s (%d): Absender „%s“ ist nicht „%s“: nichts übernommen" % (d.get("title"), d["id"], args["firma"], k["name"]))
+            print("vertraege: #%d: ein anderer Absender als der gesuchte: nichts übernommen" % d["id"])
             continue
         if args:   # only what the card lacks, under its own name: Homes would add a second number beside one
             hat = {"telefon": k.get("telefon"), "email": k.get("email"), "iban": k.get("iban"), "anschrift": hat_anschrift(k),
@@ -972,8 +979,8 @@ def briefe(api, rec, gelesen, schon, salat, personen, mails, namen):
             if len(args) == 1:
                 args, weg = None, weg + ["nichts, was „%s“ fehlt" % k["name"]]
         gefragt[str(d["id"])] = {"offen": args, "am": am, "fuer": k["name"]} if args else {"status": "keiner", "verworfen": weg, "am": am, "fuer": k["name"]}
-        print("vertraege: %s (%d): Absender gelesen, weil „%s“ im Adressbuch %s fehlt: %s" % (
-            d.get("title"), d["id"], k["name"], fehlt, ", ".join(a for a in (args or {}) if a != "firma") or "nichts gefunden"))
+        print("vertraege: #%d: Absender gelesen, weil im Adressbuch %s fehlt: %s" % (
+            d["id"], fehlt, ", ".join(a for a in (args or {}) if a != "firma") or "nichts gefunden"))
     return gelesen
 
 
@@ -987,7 +994,7 @@ def verlaengern(api, d, fid, termin, heute, markiert, prüfen_tag):
                       "Vertrag verlängert (laib). Bitte den nächsten Kündigungstermin eintragen, oder das Feld leeren, wenn der "
                       "Vertrag gekündigt ist." % termin.strftime("%d.%m.%Y"), prüfen_tag)
             markiert[key] = heute.isoformat()
-            print("vertraege: %s (%d): Kündigungstermin %s vorbei, keine Verlängerung im Text, prüfen" % (d.get("title"), d["id"], termin))
+            print("vertraege: #%d: Kündigungstermin vorbei, keine Verlängerung im Text, prüfen" % d["id"])
         return None
     neu = termin
     while neu < heute:
@@ -1000,7 +1007,7 @@ def verlaengern(api, d, fid, termin, heute, markiert, prüfen_tag):
     api("PATCH", "/api/documents/%d/" % d["id"], {"custom_fields": [{"field": f, "value": x} for f, x in have.items()]})
     api("POST", "/api/documents/%d/notes/" % d["id"], {"note": "Nächster Kündigungstermin von %s auf %s verlegt (laib): laut Text „%s“. "
         "Ist der Vertrag gekündigt, das Feld leeren." % (termin.strftime("%d.%m.%Y"), neu.strftime("%d.%m.%Y"), v[1])})
-    print("vertraege: %s (%d): Kündigungstermin %s vorbei, verlängert auf %s" % (d.get("title"), d["id"], termin, neu))
+    print("vertraege: #%d: Kündigungstermin vorbei, verlängert" % d["id"])
     return neu
 
 
@@ -1041,7 +1048,7 @@ def main():
     if typen:   # by type only: a tag makes no contract (2026-11-06)
         for d in api.all("/api/documents/?document_type__id__in=%s" % ",".join(map(str, typen))):
             if regelmaessig(d):
-                print("vertraege: %s (%d): eine regelmäßige Mitteilung, kein Vertrag: nicht gelesen" % (d.get("title"), d["id"]))
+                print("vertraege: #%d: eine regelmäßige Mitteilung, kein Vertrag: nicht gelesen" % d["id"])
             else:
                 docs[d["id"]] = d
     rechnungen = {}   # #818: by type or tag, or the scan service's art at the title's start
@@ -1106,7 +1113,7 @@ def main():
             antwort = modell(frage(d.get("content") or "", {**beschreibung, **hilfen, **(KONTAKT if kontakt else {})},
                                    was + (" und den Absender" if kontakt else "")))
         except (OSError, ValueError, KeyError, IndexError) as e:
-            print("vertraege: das Modell antwortet nicht (%s), der nächste Lauf fragt wieder" % e)
+            print("vertraege: das Modell antwortet nicht (%s), der nächste Lauf fragt wieder" % fehlerart(e))
             LAUF["modell_weg"] = True
             break
         antwort = antwort if isinstance(antwort, dict) else {}
@@ -1116,15 +1123,14 @@ def main():
             am = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             rec.setdefault("kontakte", {})[str(d["id"])] = {"offen": args, "am": am} if args else {"status": "keiner", "verworfen": weg, "am": am}
             if weg:
-                print("vertraege: %s (%d): vom Absender nicht übernommen: %s" % (d.get("title"), d["id"], ", ".join(weg)))
+                print("vertraege: #%d: vom Absender %d Angaben nicht übernommen" % (d["id"], len(weg)))
         if fertig:
             continue
         gefuellt, verworfen = lesen(api, d, antwort, f, prüfen_tag, "rechnung" in arten, was)
         LAUF["rechnungen" if "rechnung" in arten else "vertraege"] += 1
         rec["dokumente"][str(d["id"])] = {"text": sha, "felder": sorted(f), "gefuellt": gefuellt, "verworfen": verworfen,
                                           "am": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-        print("vertraege: %s (%d): gefüllt %s%s" % (d.get("title"), d["id"], ", ".join(gefuellt) or "nichts",
-                                                    "; prüfen: " + ", ".join(verworfen) if verworfen else ""))
+        print("vertraege: #%d: %d Felder gefüllt%s" % (d["id"], len(gefuellt), ", %d zu prüfen" % len(verworfen) if verworfen else ""))
     if homes and ki and not LAUF.get("modell_weg"):
         gelesen = briefe(api, rec, gelesen, set(docs) | set(rechnungen), salat, personen, mails, namen)
     if homes:
@@ -1149,7 +1155,7 @@ def main():
         nf = frist(f)
         if not nf:
             if key not in rec["erinnerungen"]:
-                print("vertraege: %s (%d): die Kündigungsfrist %r nennt keine Zeit, keine Erinnerung" % (d.get("title"), d["id"], f))
+                print("vertraege: #%d: die Kündigungsfrist nennt keine Zeit, keine Erinnerung" % d["id"])
             continue
         if nf[2] and not periodenende(termin, nf[2]) and "ende:" + key not in markiert:
             ende = next(name for k, name in ENDEN.values() if k == nf[2])
@@ -1171,20 +1177,20 @@ def main():
         if key in rec["erinnerungen"]:
             continue
         if not homes:
-            print("vertraege: %s (%d): kündigen bis %s, aber ohne Homes keine Erinnerung im Kalender" % (d.get("title"), d["id"], bis.strftime("%d.%m.%Y")))
+            print("vertraege: #%d: ohne Homes keine Erinnerung im Kalender" % d["id"])
             continue
         text = "Kündigung prüfen: " + was
         wann = max(erinnerungstag, heute).isoformat()
         try:
             ok = erinnern(text, wann)
         except (OSError, ValueError) as e:
-            print("vertraege: Homes antwortet nicht (%s), der nächste Lauf versucht es wieder" % e)
+            print("vertraege: Homes antwortet nicht (%s), der nächste Lauf versucht es wieder" % fehlerart(e))
             homes = None
             continue
         if ok:
             rec["erinnerungen"][key] = {"wann": wann, "bis": bis.isoformat()}
             LAUF["erinnerungen"] += 1
-            print("vertraege: Erinnerung am %s: %s" % (wann, text))
+            print("vertraege: #%d: Erinnerung angelegt" % d["id"])
 
     speichern(path, rec, am)
 

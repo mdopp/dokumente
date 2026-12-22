@@ -20,7 +20,7 @@ as Dokumente's own way to Homes) hands on a person's wish for a stack they
 started: {"person", "aktion": letzter | zusammen | trennen | titel | start,
 "titel"?, "nummer"?, "zitat"?, "fuer"?, "wie"?}; scan.py's wunsch answers.
 """
-import hmac, importlib.util, json, os, subprocess, sys, threading, time, traceback
+import hmac, importlib.util, json, os, re, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -43,6 +43,19 @@ scan = _lade_scan()
 
 def log(msg):
     print("dokumente: " + msg, flush=True)
+
+
+ZEILE = re.compile(r"(?:vertraege|ordnen|doppelt|zuteilen): |Traceback |\s+File \"[^\"]+\", line \d+, in \S+$")
+FEHLER = re.compile(r"([\w.]+(?:Error|Exception|Exit|Interrupt|Expired))\b")
+
+
+def ohne_inhalt(z):
+    """a helper's line for the log, which every agent of the box may read: its own sentence (they name ids, kinds and
+    counts), of a traceback where and which class; "" for anything else, an exception's text may quote a letter"""
+    if ZEILE.match(z):
+        return z
+    m = FEHLER.match(z)
+    return m.group(1) if m else ""
 
 
 def jetzt():
@@ -132,7 +145,7 @@ class Auswertung:
                 try:
                     self.lauf(anlass)
                 except Exception:
-                    log(traceback.format_exc())
+                    log(scan.spur())
 
     def lauf(self, anlass):
         """one run of the helper; its messages to laib-notify, its result into the status"""
@@ -170,9 +183,9 @@ class Auswertung:
             z = z.rstrip("\n")
             if z.startswith("meldung {"):
                 self.melden(z[len("meldung "):])
-            elif z:
-                log(z)
-                letzte = (letzte + [z])[-5:]
+            elif ohne_inhalt(z):
+                log(ohne_inhalt(z))
+                letzte = (letzte + [ohne_inhalt(z)])[-5:]
         rc = p.wait()
         uhr.cancel()
         lauf, rec = {}, {}
@@ -221,16 +234,16 @@ class Auswertung:
                     h = json.loads(z[len("hängt "):])
                     probleme.setdefault(h["was"], h)
                 except (ValueError, KeyError, TypeError):
-                    log("%s: %s" % (name, z))
+                    log("%s: eine Zeile „hängt“ war nicht lesbar" % name)
             elif z.startswith(name + " {"):
                 try:
                     ergebnis = json.loads(z[len(name) + 1:])
                 except ValueError:
                     pass
-            elif z:
-                log(z)
+            elif ohne_inhalt(z):
+                log(ohne_inhalt(z))
         if r.returncode != 0:
-            probleme.setdefault(name + "-abbruch", {**abbruch, "einzelheiten": " | ".join(r.stdout.splitlines()[-3:]),
+            probleme.setdefault(name + "-abbruch", {**abbruch, "einzelheiten": " | ".join([x for x in map(ohne_inhalt, r.stdout.splitlines()) if x][-3:]),
                                                     "detail": "Ein Schritt nach dem Scannen (%s) bricht ab" % name.capitalize()})
             return None, ergebnis
         return ordner, ergebnis
@@ -376,9 +389,9 @@ def leere_absender(rec):
     if not leer:
         return []
     return [{"severity": "gelb",
-             "detail": "Absender aus dem Haushalt ohne Dokumente: %s (Dokumente hat sie von den Dokumenten genommen, die KI hatte "
-                       "sie als Absender eingetragen)" % ", ".join("„%s“" % n for n in leer[:10]),
-             "fix": "in Paperless unter Korrespondenten löschen, wenn sie niemand braucht; Dokumente löscht keine, "
+             "detail": "%d Absender aus dem Haushalt ohne Dokumente (Dokumente hat sie von den Dokumenten genommen, die KI hatte "
+                       "sie als Absender eingetragen)" % len(leer),
+             "fix": "in Paperless unter Korrespondenten die ohne Dokumente löschen, wenn sie niemand braucht; Dokumente löscht keine, "
                     "weil Paperless nicht kennzeichnet, welche die KI angelegt hat"}]
 
 
