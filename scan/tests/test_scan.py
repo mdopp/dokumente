@@ -469,6 +469,33 @@ class Trennen(unittest.TestCase):
         self.assertFalse(scan.anders(scan.kennung(rechnung), scan.kennung(rechnung)))
         self.assertEqual(scan.briefkopf("Familie Beispiel\n12345 Musterstadt\nDatum: 01.02.2024\nsiehe Seite 2"), 1, "a reference is no page two")
 
+    ANTRAG = [
+        "Muster Versicherung AG\nAntrag Kfz-Versicherung\nHerrn Max Beispiel\nMusterweg 1\n12345 Musterstadt\nAntragsnummer: 70012345\nDatum: 02.03.2024\nSeite 1 von 4",
+        "Muster Versicherung AG\nFahrzeugdaten\nErstzulassung 11.05.2019\nSeite 2 von 4",
+        "Muster Versicherung AG\nHerrn Max Beispiel\n12345 Musterstadt\nSEPA-Lastschriftmandat\nDatum: 05.03.2024\nSeite 3 von 4",
+        "Muster Versicherung AG\nEinwilligung und Unterschrift\nOrt, Datum 06.03.2024\nSeite 4 von 4"]
+
+    def test_a_form_whose_pages_count_on_stays_one_though_the_model_starts_each_and_their_dates_differ(self):
+        jede = lambda m: json.dumps({"seiten": [{"seite": int(n), "neu": True, "absender": "Muster Versicherung AG"} for n, _ in gesendet(m)]})
+        docs, _ = scan.trennen(briefe(*self.ANTRAG, RECHNUNG % (2021, 21, 2021)), jede)
+        self.assertEqual([[s.nr for s in d.seiten] for d in docs], [[1, 2, 3, 4], [5]])
+
+    def test_counting_on_needs_the_same_total_the_next_number_and_the_page_right_before(self):
+        for davor, seite in (("Seite 1 von 4", "Seite 2 von 5"), ("Seite 1 von 4", "Seite 3 von 4"), ("Seite 1 von 4", "Seite 1 von 4"), ("", "Seite 2 von 4")):
+            self.assertFalse(scan.zaehlt_weiter(davor, seite), (davor, seite))
+        self.assertTrue(scan.zaehlt_weiter("Blatt 1/2", "Blatt 2/2"))
+        # another sender's page two right behind a page one: two documents that lost a page each, not one
+        docs, _ = scan.laeufe(briefe("Klinik Seeblick\nBefund\nSeite 1 von 2", "Klinikum Nord\nBericht\nSeite 2 von 2"),
+                              {1: (True, False, "Klinik Seeblick"), 2: (True, False, "Klinikum Nord")}, {})
+        self.assertEqual(len(docs), 2)
+
+    def test_an_application_s_number_holds_its_pages_but_not_the_insurer_s_later_letter(self):
+        antrag = "Muster Versicherung AG\nHerrn Max Beispiel\n12345 Musterstadt\nAntragsnummer: 70012345\nDatum: 02.03.2024\nAntrag"
+        beratung = "Beratungsprotokoll\nzur Antragsnummer 70012345\nWunsch: Vollkasko"
+        antwort_ = "Muster Versicherung AG\nHerrn Max Beispiel\n12345 Musterstadt\nDatum: 20.03.2024\nIhr Antrag Nr. 70012345\nVielen Dank"
+        docs, _ = scan.laeufe(briefe(antrag, beratung, antwort_), {n: (True, False, "Muster Versicherung AG") for n in (1, 2, 3)}, {})
+        self.assertEqual([[s.nr for s in d.seiten] for d in docs], [[1, 2], [3]])
+
     def test_a_page_never_joins_a_document_whose_pages_it_does_not_follow(self):
         # dokumente#12, the box 2026-10-29T18-03-48: the model's answer was right, the page-two rule made it
         # wrong: the EKG's page two went to the next report (8,6), the other hospital's page two waited and
