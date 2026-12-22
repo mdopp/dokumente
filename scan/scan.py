@@ -265,7 +265,9 @@ ZOLL = 100          # the comparison works at this many dots per inch
 MARKE = 0.10        # how much darker than its paper a mark is at least (0 paper, 1 black)
 SPUR = 10           # so many pixels (at ZOLL) of its own within 4 mm are something: a digit has about 20 to 40
 DEUTLICH = 100      # so many on the page are no speck: a signature has several hundred
-DURCH = 0.25        # from this correlation on, the mirrored other side is in the picture
+DURCH = 0.2         # from this correlation on, the mirrored other side is in the picture
+NACHBAR = 0.5       # … a page that is not the sheet's other side by the count, only scanned before or after it
+SPIEGEL = 0.1       # so much better must it fit mirrored than as it is: two like forms in a row fit unmirrored
 
 
 @dataclass
@@ -277,6 +279,7 @@ class Befund:
     marken: int = 0          # pixels darker than the paper
     eigen: int = 0           # … that the other side does not explain
     dicht: int = 0           # the most of those within 4 mm
+    zu: int = 0              # which page it shows: -1 the one scanned before, 1 the one after, 0 none
     foto: bool = False       # too much of it is dark for a paper with print: left as it is
 
     @property
@@ -286,13 +289,13 @@ class Befund:
     @property
     def fraglich(self):
         """mostly show-through, and still something: kept, and the person is told"""
-        return not self.leer and self.korr >= DURCH and self.eigen < DEUTLICH
+        return not self.leer and bool(self.zu) and self.eigen < DEUTLICH
 
     @property
     def sicher(self):
         """marks of its own that no later rule may call blank: enough of them, or left over beside a show-through; a few
         specks on a bright page are the older rules' to judge (dust on the glass, #568)"""
-        return self.foto or not self.leer and (self.eigen >= DEUTLICH or self.korr >= DURCH)
+        return self.foto or not self.leer and (self.eigen >= DEUTLICH or bool(self.zu))
 
 
 def _grau(b):
@@ -333,12 +336,19 @@ def papier(g):
     return np.maximum(_groesse(np.maximum(t, 0.8 * np.percentile(t, 90)), *g.shape), 0.05)
 
 
-def _lage(b, f):
-    """(correlation, the other side as it lies in this one): mirrored left to right, or top to bottom when one side was
-    fed the other way; moved up to 10 mm and turned up to 1°"""
+def _lage(b, andere):
+    """(correlation, which, that page as it lies in this one) for the page that shines through b best. andere: (its
+    distance in scan order, whether it is the sheet's other side by the count, its marks). A page counts only mirrored,
+    left to right or top to bottom, and clearly better so than unmirrored; one that is not the other side by the count
+    only as strongly as a true one, and clearly better than that. Moved up to 10 mm and turned up to 1°"""
     import numpy as np
     from PIL import Image, ImageFilter
-    weich = lambda a: _filter(np.minimum(a, 0.4) / 0.4, ImageFilter.GaussianBlur(2))
+
+    def weich(a):   # the letters, not the lines: two letters set alike have their lines in the same places
+        a = _filter(np.minimum(a, 0.4) / 0.4, ImageFilter.GaussianBlur(1.5))
+        n = 20   # less the mean of 1 cm of its own line
+        summe = np.cumsum(np.pad(a, ((0, 0), (n + 1, n)), mode="edge"), axis=1)
+        return a - (summe[:, 2 * n + 1:] - summe[:, :-2 * n - 1]) / (2 * n + 1)
     ziel = weich(b)
     ziel = ziel - ziel.mean()
     betrag = lambda x: float(np.sqrt((x * x).sum()))
@@ -354,18 +364,26 @@ def _lage(b, f):
         c = np.roll(c, (weit, weit), axis=(0, 1))[:2 * weit + 1, :2 * weit + 1]
         y, x = np.unravel_index(int(np.argmax(c)), c.shape)
         return float(c[y, x] / (nq * nz)), y - weit, x - weit
+    funde = []
+    for weg, blatt, f in andere:
+        k, a = max(((passt(a)[0], a) for a in (f[:, ::-1], f[::-1, :])), key=lambda t: t[0])
+        if k >= (DURCH if blatt else NACHBAR) and k >= SPIEGEL + max(passt(a)[0] for a in (f, f[::-1, ::-1])):
+            funde.append((k - (0 if blatt else SPIEGEL), weg, a))   # the sheet's other side unless the other fits clearly better
+    if not funde:
+        return 0.0, 0, None
+    _, weg, a = max(funde, key=lambda t: t[0])
     dreh = lambda a, w: np.asarray(Image.fromarray(a.astype(np.float32)).rotate(w, resample=2)) if w else a
-    a = max((f[:, ::-1], f[::-1, :]), key=lambda a: passt(a)[0])
     a = max((dreh(a, w) for w in (0, -0.5, 0.5, -1, 1)), key=lambda a: passt(a)[0])
     k, dy, dx = passt(a)
     out = np.zeros_like(a)
     h, w = a.shape
     out[max(0, dy):h + min(0, dy), max(0, dx):w + min(0, dx)] = a[max(0, -dy):h - max(0, dy), max(0, -dx):w - max(0, dx)]
-    return k, out
+    return k, weg, out
 
 
 def vergleichen(seite, andere, dpi):
-    """a side against the other one of its sheet, both as scanned: (Befund, the page with white paper, the same with only
+    """a side against the ones scanned right before and after it, andere: [(-1 or 1, whether it is the sheet's other side
+    by the count, the page)], all as scanned: (Befund, the page with white paper, the same with only
     its own marks, for the OCR); None where it cannot be told (no numpy, no page's size)"""
     try:
         import numpy as np
@@ -373,17 +391,19 @@ def vergleichen(seite, andere, dpi):
     except ImportError:
         return None
     k = max(1, round(dpi / ZOLL))
-    if min(seite.w, seite.h, andere.w, andere.h) < 200 * k:
+    if min(seite.w, seite.h) < 200 * k:
         return None
-    voll = _grau(seite)
-    g, f = _klein(voll, k), _klein(_grau(andere), k)
+    g = _klein(_grau(seite), k)
     hell = papier(g)
-    b, d = np.clip(1 - g / hell, 0, 1), np.clip(1 - f / papier(f), 0, 1)
-    if d.shape != b.shape:   # the sides' lengths differ by a few lines
-        gleich_ = np.zeros_like(b)
-        h, w = min(b.shape[0], d.shape[0]), min(b.shape[1], d.shape[1])
-        gleich_[:h, :w] = d[:h, :w]
-        d = gleich_
+    b, daneben = np.clip(1 - g / hell, 0, 1), []
+    for weg, blatt, bild in andere:
+        if min(bild.w, bild.h) < 200 * k:
+            continue
+        f = _klein(_grau(bild), k)
+        d = np.zeros_like(b)   # the pages' lengths differ by a few lines
+        h, w = min(b.shape[0], f.shape[0]), min(b.shape[1], f.shape[1])
+        d[:h, :w] = np.clip(1 - f / papier(f), 0, 1)[:h, :w]
+        daneben.append((weg, blatt, d))
     e = Befund(grund=round(float(np.median(hell)), 3), foto=bool((b > 0.3).mean() > 0.35))
     if e.foto:
         return e, seite, seite
@@ -392,9 +412,9 @@ def vergleichen(seite, andere, dpi):
     rand = int(4 / 25.4 * ZOLL)
     innen = np.zeros(b.shape, dtype=bool)
     innen[rand:-rand, rand:-rand] = True   # the sheet's edge and its shadow
-    e.korr, drueben = _lage(b, d)
+    e.korr, e.zu, drueben = _lage(b, daneben)
     erklaert = np.full(b.shape, grenze)
-    if e.korr >= DURCH:
+    if e.zu:
         kern = _filter(drueben, ImageFilter.GaussianBlur(1))
         wo = (kern > 0.3) & innen
         e.blass = float(np.median(b[wo] / kern[wo])) if wo.sum() > 50 else 0.0
@@ -416,7 +436,7 @@ def vergleichen(seite, andere, dpi):
     a = np.frombuffer(seite.data, dtype=np.uint8).reshape(seite.h, seite.w, seite.c)
     weiss = np.clip(a / _groesse(hell, seite.h, seite.w)[:, :, None], 0, 255).astype(np.uint8)
     sauber_ = Bild(seite.w, seite.h, seite.c, weiss.tobytes())
-    if e.korr < DURCH:
+    if not e.zu:
         return e, sauber_, sauber_
     behalten = _groesse(_filter(eigen.astype(np.float32), ImageFilter.MaxFilter(9)), seite.h, seite.w, 0) > 0.5
     return e, sauber_, Bild(seite.w, seite.h, seite.c, np.where(behalten[:, :, None], weiss, 255).astype(np.uint8).tobytes())
@@ -492,19 +512,19 @@ def strichcodes(b):
         lib.zbar_image_scanner_destroy(scanner)
 
 
-def blatt_vergleichen(cfg, a, b):
-    """the two sides of a sheet, files as scanned: per side what pruefe_seite needs, the page's file now with white
-    paper; {} each where the comparison cannot tell. The raw pages in roh/ stay as they came"""
-    seiten, out = [lies_pnm(a), lies_pnm(b)], []
-    for pfad, seite, andere in ((a, *seiten), (b, *seiten[::-1])):
-        e = vergleichen(seite, andere, cfg.dpi)
-        if not e:
-            return {}, {}
-        lesbar = pfad + ".lesen" + os.path.splitext(pfad)[1]
-        schreib_pnm(e[1], pfad)
-        schreib_pnm(e[2], lesbar)
-        out.append({"befund": e[0], "hell": helligkeit(seite), "lesbar": lesbar})
-    return tuple(out)
+def seite_vergleichen(cfg, quellen, i, ziel):
+    """page i of quellen, the raw pages in scan order, against the one before and the one after it: what pruefe_seite
+    needs, and in ziel, its copy, the page with white paper; {} where the comparison cannot tell. In a duplex run the
+    count says which of the two is the sheet's other side; a page missing or a stack put in otherwise shifts that, so
+    both are asked. The raw pages stay as they came"""
+    seite = lies_pnm(quellen[i])
+    e = vergleichen(seite, [(j - i, cfg.duplex and j == i ^ 1, lies_pnm(quellen[j])) for j in (i - 1, i + 1) if 0 <= j < len(quellen)], cfg.dpi)
+    if not e:
+        return {}
+    lesbar = ziel + ".lesen" + os.path.splitext(ziel)[1]
+    schreib_pnm(e[1], ziel)
+    schreib_pnm(e[2], lesbar)
+    return {"befund": e[0], "hell": helligkeit(seite), "lesbar": lesbar}
 
 
 def ist_trenner(b):
@@ -543,7 +563,7 @@ def pruefe_seite(pfad, nr, text=None, quelle=0, befund=None, hell=None, lesbar="
     if befund:
         s.eigen, s.fraglich, s.mess = befund.sicher, befund.fraglich, dict(befund.__dict__)
         if befund.leer and not ist_trenner(b):   # decided by the picture: what an OCR reads in a show-through is no evidence
-            s.leer, s.warum = True, "nur die durchscheinende Vorderseite" if befund.marken and befund.korr >= DURCH else "keine eigenen Zeichen"
+            s.leer, s.warum = True, "nur die durchscheinende Vorderseite" if befund.marken and befund.zu else "keine eigenen Zeichen"
             return s
     lesen = text is None or woerter(text) < 20
     if not lesen:
@@ -1308,28 +1328,26 @@ def pruefe_stapel(cfg, zeit):
             bilder = json.load(f).get("bilder") or rohseiten(os.path.join(ordner, "roh"), cfg.duplex)
     except (OSError, ValueError):
         return "Den Stapel %s gibt es im Archiv nicht (mehr)." % zeit
-    if not bilder or not cfg.duplex:
-        return "Der Stapel %s ist kein beidseitiger Scan: hier gibt es keine Rückseiten zu vergleichen." % zeit
+    if not bilder:
+        return "Der Stapel %s kam nicht vom Scanner: hier gibt es keine Rückseiten zu vergleichen." % zeit
     try:
         with open(os.path.join(ordner, "plan.json")) as f:
             plan = json.load(f)
     except (OSError, ValueError):
         plan = {}
     alt = {(len(bilder) + 1 - s["nr"] if plan.get("umgedreht") else s["nr"]): "leer" if s.get("leer") else "Trennblatt" if s.get("trenner") else "da" for s in plan.get("seiten") or []}
-    zeilen = ["Seite  hell  Papier  Durchschein  Stärke  Marken  eigene  dichteste  Wörter  damals  jetzt"]
+    zeilen = ["Seite  hell  Papier  Durchschein  zu Seite  Stärke  Marken  eigene  dichteste  Wörter  damals  jetzt"]
     with tempfile.TemporaryDirectory() as d:
-        pfade = []
         for i, src in enumerate(vorn_zuerst(cfg, bilder), 1):
-            pfade.append(os.path.join(d, "s-%d%s" % (i, os.path.splitext(src)[1])))
-            shutil.copyfile(src, pfade[-1])
-        for i in range(0, len(pfade), 2):
-            paar = blatt_vergleichen(cfg, *pfade[i:i + 2]) if i + 1 < len(pfade) else ({}, {})
-            for k, pfad in enumerate(pfade[i:i + 2]):
-                s = pruefe_seite(pfad, i + k + 1, **paar[k])
-                m = Befund(**s.mess)
-                jetzt_ = "Trennblatt" if s.trenner else "leer" if s.leer else "fraglich" if s.fraglich else "da"
-                zeilen.append("%5d  %.3f  %.3f  %11.3f  %6.3f  %6d  %6d  %9d  %6d  %6s  %s" % (
-                    s.nr, s.hell, m.grund, m.korr, m.blass, m.marken, m.eigen, m.dicht, s.woerter, alt.get(s.nr, "-"), jetzt_))
+            pfad = os.path.join(d, "s-%d%s" % (i, os.path.splitext(src)[1]))
+            shutil.copyfile(src, pfad)
+            r = bilder.index(src)
+            s = pruefe_seite(pfad, i, **seite_vergleichen(cfg, bilder, r, pfad))
+            m = Befund(**s.mess)
+            zu = m.zu and vorn_zuerst(cfg, bilder).index(bilder[r + m.zu]) + 1
+            jetzt_ = "Trennblatt" if s.trenner else "leer" if s.leer else "fraglich" if s.fraglich else "da"
+            zeilen.append("%5d  %.3f  %.3f  %11.3f  %8d  %6.3f  %6d  %6d  %9d  %6d  %6s  %s" % (
+                s.nr, s.hell, m.grund, m.korr, zu, m.blass, m.marken, m.eigen, m.dicht, s.woerter, alt.get(s.nr, "-"), jetzt_))
     return "\n".join(zeilen)
 
 
@@ -2187,11 +2205,8 @@ class Dienst:
         out = []
         for i, p in enumerate(bilder):
             self.zustand("trennt", "liest Seite %d von %d" % (i + 1, len(bilder)), stapel, seite=i + 1, seiten=len(bilder))
-            if not original and self.cfg.duplex and i % 2 == 0 and i + 1 < len(bilder):
-                paar = blatt_vergleichen(self.cfg, p, bilder[i + 1])
-            elif i % 2 == 0:
-                paar = {}, {}
-            out.append(pruefe_seite(p, i + 1, texte[i], quellen[i], **paar[i % 2]))
+            mess = {} if original else seite_vergleichen(self.cfg, stapel.bilder, stapel.bilder.index(roh[i]), p)
+            out.append(pruefe_seite(p, i + 1, texte[i], quellen[i], **mess))
         for p in glob.glob(os.path.join(seiten_dir, "*.lesen.*")):
             os.unlink(p)
         gewendet = not original and self.cfg.duplex and verkehrt(out)
