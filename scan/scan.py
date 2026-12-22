@@ -6,7 +6,9 @@ Two ways in, one way through. A stack is a file in the inbox folder
 folder) or a run of a SANE scanner, on the network or the box's USB
 (SCANNER, #801; ordered with `laib scan start`). Each page is turned (Tesseract OSD), read (OCR deu)
 and judged blank (bright and almost no words, or a back page where the
-front's print shows through: mirrored, the OCR reads clearly more). A page
+front's print shows through: a duplex sheet's two sides are compared as pictures,
+each with the other mirrored, and a side with no mark of its own is none; what
+an OCR reads in a show-through is no evidence). A page
 whose Code 128 or QR code reads PATCH T is a separator sheet (#814, Paperless'
 CONSUMER_BARCODE_STRING, Homes prints them): a stack with one cuts there, the
 documents are the runs between, and the model only names each run. Without one, the
@@ -48,12 +50,12 @@ it by itself once the model answers again (the card free, the router behind
 the lease's proxy listing the model), at most NACHHOLEN times within a day,
 WARTEN apart. Only after that does it go to Paperless as „Stapel unsortiert“.
 
-Stdlib only, apart from Pillow and img2pdf for images and PDFs and libzbar
+Stdlib only, apart from Pillow and img2pdf for images and PDFs, numpy for that comparison and libzbar
 (through ctypes) for the separators' codes; the command-line tools
 (scanimage, tesseract, pdftoppm, pdftotext, qpdf) come with the image
 (scan/Containerfile).
 """
-import collections, concurrent.futures, ctypes, datetime, glob, hashlib, http.client, ipaddress, json, os, re, shutil, socket, ssl, subprocess, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
+import collections, concurrent.futures, ctypes, datetime, glob, hashlib, http.client, ipaddress, json, os, re, shutil, socket, ssl, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 from dataclasses import dataclass, field
 
 ZEIT = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$")
@@ -249,6 +251,169 @@ def gedreht(b, grad):
     return Bild(b.h, b.w, b.c, b"".join(rows))
 
 
+# ---- a sheet's two sides against each other: what only shines through is no page ----
+
+ZOLL = 100          # the comparison works at this many dots per inch
+MARKE = 0.10        # how much darker than its paper a mark is at least (0 paper, 1 black)
+SPUR = 10           # so many pixels (at ZOLL) of its own within 4 mm are something: a digit has about 20 to 40
+DEUTLICH = 100      # so many on the page are no speck: a signature has several hundred
+DURCH = 0.25        # from this correlation on, the mirrored other side is in the picture
+
+
+@dataclass
+class Befund:
+    """one side of a sheet, measured on the image; numbers only"""
+    grund: float = 1.0       # its paper's brightness: the second sensor's is ~0.15 darker
+    korr: float = 0.0        # how well the mirrored other side explains it
+    blass: float = 0.0       # how strongly the other side's print comes through
+    marken: int = 0          # pixels darker than the paper
+    eigen: int = 0           # … that the other side does not explain
+    dicht: int = 0           # the most of those within 4 mm
+    foto: bool = False       # too much of it is dark for a paper with print: left as it is
+
+    @property
+    def leer(self):
+        return not self.foto and self.dicht < SPUR
+
+    @property
+    def fraglich(self):
+        """mostly show-through, and still something: kept, and the person is told"""
+        return not self.leer and self.korr >= DURCH and self.eigen < DEUTLICH
+
+    @property
+    def sicher(self):
+        """marks of its own that no later rule may call blank: enough of them, or left over beside a show-through; a few
+        specks on a bright page are the older rules' to judge (dust on the glass, #568)"""
+        return self.foto or not self.leer and (self.eigen >= DEUTLICH or self.korr >= DURCH)
+
+
+def _grau(b):
+    import numpy as np
+    a = np.frombuffer(b.data, dtype=np.uint8).reshape(b.h, b.w, b.c)
+    return a[:, :, 0] if b.c == 1 else a.mean(axis=2).astype(np.uint8)
+
+
+def _klein(a, k):
+    h, w = a.shape[0] // k * k, a.shape[1] // k * k
+    return a[:h, :w].reshape(h // k, k, w // k, k).mean(axis=(1, 3)) / 255.0
+
+
+def _groesse(a, h, w, art=2):
+    from PIL import Image
+    import numpy as np
+    return np.asarray(Image.fromarray(a.astype(np.float32)).resize((w, h), art))
+
+
+def _filter(a, f):
+    """a Pillow filter over values 0…1"""
+    from PIL import Image
+    import numpy as np
+    return np.asarray(Image.fromarray((np.clip(a, 0, 1) * 255).astype(np.uint8)).filter(f)) / 255.0
+
+
+def papier(g):
+    """the paper's brightness everywhere on the page: the bright tenth of each 6 mm, the brightest of its neighbours,
+    smoothed; never far below the page's own, or the inside of a photo would count as paper"""
+    import numpy as np
+    n = 24
+    h, w = max(1, g.shape[0] // n), max(1, g.shape[1] // n)
+    t = np.percentile(g[:h * n, :w * n].reshape(h, n, w, n).transpose(0, 2, 1, 3).reshape(h, w, n * n), 90, axis=2)
+    p = np.pad(t, 1, mode="edge")
+    t = np.max([p[y:y + h, x:x + w] for y in range(3) for x in range(3)], axis=0)
+    p = np.pad(t, 1, mode="edge")
+    t = np.mean([p[y:y + h, x:x + w] for y in range(3) for x in range(3)], axis=0)
+    return np.maximum(_groesse(np.maximum(t, 0.8 * np.percentile(t, 90)), *g.shape), 0.05)
+
+
+def _lage(b, f):
+    """(correlation, the other side as it lies in this one): mirrored left to right, or top to bottom when one side was
+    fed the other way; moved up to 10 mm and turned up to 1°"""
+    import numpy as np
+    from PIL import Image, ImageFilter
+    weich = lambda a: _filter(np.minimum(a, 0.4) / 0.4, ImageFilter.GaussianBlur(2))
+    ziel = weich(b)
+    ziel = ziel - ziel.mean()
+    betrag = lambda x: float(np.sqrt((x * x).sum()))
+    fz, nz, weit = np.fft.rfft2(ziel), betrag(ziel), int(10 / 25.4 * ZOLL)
+
+    def passt(a):
+        q = weich(a)
+        q = q - q.mean()
+        nq = betrag(q)
+        if nq * nz < 1e-6:
+            return 0.0, 0, 0
+        c = np.fft.irfft2(fz * np.conj(np.fft.rfft2(q)), s=ziel.shape)
+        c = np.roll(c, (weit, weit), axis=(0, 1))[:2 * weit + 1, :2 * weit + 1]
+        y, x = np.unravel_index(int(np.argmax(c)), c.shape)
+        return float(c[y, x] / (nq * nz)), y - weit, x - weit
+    dreh = lambda a, w: np.asarray(Image.fromarray(a.astype(np.float32)).rotate(w, resample=2)) if w else a
+    a = max((f[:, ::-1], f[::-1, :]), key=lambda a: passt(a)[0])
+    a = max((dreh(a, w) for w in (0, -0.5, 0.5, -1, 1)), key=lambda a: passt(a)[0])
+    k, dy, dx = passt(a)
+    out = np.zeros_like(a)
+    h, w = a.shape
+    out[max(0, dy):h + min(0, dy), max(0, dx):w + min(0, dx)] = a[max(0, -dy):h - max(0, dy), max(0, -dx):w - max(0, dx)]
+    return k, out
+
+
+def vergleichen(seite, andere, dpi):
+    """a side against the other one of its sheet, both as scanned: (Befund, the page with white paper, the same with only
+    its own marks, for the OCR); None where it cannot be told (no numpy, no page's size)"""
+    try:
+        import numpy as np
+        from PIL import ImageFilter
+    except ImportError:
+        return None
+    k = max(1, round(dpi / ZOLL))
+    if min(seite.w, seite.h, andere.w, andere.h) < 200 * k:
+        return None
+    voll = _grau(seite)
+    g, f = _klein(voll, k), _klein(_grau(andere), k)
+    hell = papier(g)
+    b, d = np.clip(1 - g / hell, 0, 1), np.clip(1 - f / papier(f), 0, 1)
+    if d.shape != b.shape:   # the sides' lengths differ by a few lines
+        gleich_ = np.zeros_like(b)
+        h, w = min(b.shape[0], d.shape[0]), min(b.shape[1], d.shape[1])
+        gleich_[:h, :w] = d[:h, :w]
+        d = gleich_
+    e = Befund(grund=round(float(np.median(hell)), 3), foto=bool((b > 0.3).mean() > 0.35))
+    if e.foto:
+        return e, seite, seite
+    mitte = float(np.median(b))
+    grenze = max(MARKE, mitte + 6 * 1.48 * float(np.median(np.abs(b - mitte))))
+    rand = int(4 / 25.4 * ZOLL)
+    innen = np.zeros(b.shape, dtype=bool)
+    innen[rand:-rand, rand:-rand] = True   # the sheet's edge and its shadow
+    e.korr, drueben = _lage(b, d)
+    erklaert = np.full(b.shape, grenze)
+    if e.korr >= DURCH:
+        kern = _filter(drueben, ImageFilter.GaussianBlur(1))
+        wo = (kern > 0.3) & innen
+        e.blass = float(np.median(b[wo] / kern[wo])) if wo.sum() > 50 else 0.0
+        nah = _filter(kern, ImageFilter.MaxFilter(7))   # blurred by the paper, and a hair beside
+        erklaert = grenze + min(0.6, 1.8 * e.blass) * nah
+        # a punched hole or a staple is as dark on both sides, near the edge
+        streif = innen.copy()
+        s = int(15 / 25.4 * ZOLL)
+        streif[s:-s, s:-s] = False
+        erklaert = np.where(streif & (nah > 0.3), np.maximum(erklaert, 1.1 * nah), erklaert)
+    eigen = (b > erklaert) & innen
+    eigen[:, eigen.mean(axis=0) > 0.5] = False   # a streak down the whole page: dust on the sensor
+    e.marken, e.eigen = int(((b > grenze) & innen).sum()), int(eigen.sum())
+    n = int(4 / 25.4 * ZOLL)
+    summe = np.pad(np.cumsum(np.cumsum(eigen.astype(np.int64), 0), 1), ((1, 0), (1, 0)))
+    e.dicht = int((summe[n:, n:] - summe[:-n, n:] - summe[n:, :-n] + summe[:-n, :-n]).max())
+    e.korr, e.blass = round(e.korr, 3), round(e.blass, 3)
+    # the paper white, every mark as much darker than its paper as it was: pale print stays, and so does what shines through
+    a = np.frombuffer(seite.data, dtype=np.uint8).reshape(seite.h, seite.w, seite.c)
+    weiss = np.clip(a / _groesse(hell, seite.h, seite.w)[:, :, None], 0, 255).astype(np.uint8)
+    sauber_ = Bild(seite.w, seite.h, seite.c, weiss.tobytes())
+    if e.korr < DURCH:
+        return e, sauber_, sauber_
+    behalten = _groesse(_filter(eigen.astype(np.float32), ImageFilter.MaxFilter(9)), seite.h, seite.w, 0) > 0.5
+    return e, sauber_, Bild(seite.w, seite.h, seite.c, np.where(behalten[:, :, None], weiss, 255).astype(np.uint8).tobytes())
+
+
 # ---- one page: turned, read, judged ----
 
 @dataclass
@@ -263,6 +428,9 @@ class Seite:
     leer: bool = False
     warum: str = ""
     quelle: int = 0          # a PDF's page number, 0 for a scanned image
+    eigen: bool = False      # marks of its own for certain (vergleichen): no rule and no model calls it blank
+    fraglich: bool = False   # kept although hardly more than the other side shines through: the person is told
+    mess: dict = field(default_factory=dict)   # the comparison's numbers, for `scan.py pruefe`
     trenner: bool = False    # a separator sheet (#814): it ends the document before it and is dropped
 
 
@@ -316,6 +484,21 @@ def strichcodes(b):
         lib.zbar_image_scanner_destroy(scanner)
 
 
+def blatt_vergleichen(cfg, a, b):
+    """the two sides of a sheet, files as scanned: per side what pruefe_seite needs, the page's file now with white
+    paper; {} each where the comparison cannot tell. The raw pages in roh/ stay as they came"""
+    seiten, out = [lies_pnm(a), lies_pnm(b)], []
+    for pfad, seite, andere in ((a, *seiten), (b, *seiten[::-1])):
+        e = vergleichen(seite, andere, cfg.dpi)
+        if not e:
+            return {}, {}
+        lesbar = pfad + ".lesen" + os.path.splitext(pfad)[1]
+        schreib_pnm(e[1], pfad)
+        schreib_pnm(e[2], lesbar)
+        out.append({"befund": e[0], "hell": helligkeit(seite), "lesbar": lesbar})
+    return tuple(out)
+
+
 def ist_trenner(b):
     return TRENNER in strichcodes(b)
 
@@ -343,27 +526,38 @@ def ocr(pfad):
         return ""
 
 
-def pruefe_seite(pfad, nr, text=None, quelle=0):
-    """a page's turn, text and blankness. text: a PDF's own text layer, used as it is when it reads"""
+def pruefe_seite(pfad, nr, text=None, quelle=0, befund=None, hell=None, lesbar=""):
+    """a page's turn, text and blankness. text: a PDF's own text layer, used as it is when it reads. befund: what the
+    comparison with the sheet's other side found (blatt_vergleichen); hell: the brightness as scanned, which the older
+    rules go by; lesbar: the picture to read, without what shines through"""
     b = lies_pnm(pfad)
-    s = Seite(nr=nr, bild=pfad, hell=helligkeit(b), quelle=quelle)
+    s = Seite(nr=nr, bild=pfad, hell=helligkeit(b) if hell is None else hell, quelle=quelle)
+    if befund:
+        s.eigen, s.fraglich, s.mess = befund.sicher, befund.fraglich, dict(befund.__dict__)
+        if befund.leer and not ist_trenner(b):   # decided by the picture: what an OCR reads in a show-through is no evidence
+            s.leer, s.warum = True, "nur die durchscheinende Vorderseite" if befund.marken and befund.korr >= DURCH else "keine eigenen Zeichen"
+            return s
     lesen = text is None or woerter(text) < 20
     if not lesen:
         s.text = text
     else:
-        grad, konf = osd(pfad)
+        grad, konf = osd(lesbar or pfad)
         if konf >= 2 and grad in (90, 180, 270):
             b = gedreht(b, grad)
             s.drehung = grad
             s.bild = re.sub(r"(\.p[gpn]m)$", r"-gedreht\1", pfad)
             schreib_pnm(b, s.bild)
+            if lesbar:
+                schreib_pnm(gedreht(lies_pnm(lesbar), grad), lesbar)
     if ist_trenner(b):
         # after the turn, before the OCR and the blank checks: a separator is bright and nearly wordless (#814)
         s.trenner, s.warum = True, "Trennblatt"
         return s
     if lesen:
-        s.text = ocr(s.bild)
+        s.text = ocr(lesbar or s.bild)
     s.woerter = woerter(s.text)
+    if s.eigen:
+        return s
     if s.hell >= HELL and s.woerter < LEER_WOERTER:
         s.leer, s.warum = True, "hell, %d Wörter" % s.woerter
     elif s.hell >= FAST_HELL and s.woerter == 0 and len(re.findall(r"\w", s.text)) < 5:
@@ -591,7 +785,7 @@ def laeufe(seiten, flags, meta):
     docs, leer, ken = [], [], None
     for s in seiten:
         neu, ist_leer, absender = flags.get(s.nr, (False, False, ""))
-        if ist_leer and (s.hell >= HELL or s.woerter < LEER_WOERTER):   # dokumente#2: a near-wordless page the model also calls blank
+        if ist_leer and not s.eigen and (s.hell >= HELL or s.woerter < LEER_WOERTER):   # dokumente#2: a near-wordless page the model also calls blank
             s.leer, s.warum = True, "das Modell: leer"
             leer.append(s)
             continue
@@ -1089,6 +1283,48 @@ def sichtbar(d, wem):
     return wem is not None and (d.get("owner") in (None, wem) or wem in (((d.get("permissions") or {}).get("view") or {}).get("users") or []))
 
 
+def vorn_zuerst(cfg, bilder):
+    """the raw pages in reading order: a feeder that gives each sheet's back first, its front first again"""
+    bilder = list(bilder)
+    if cfg.duplex and cfg.back_first:
+        return [b for i in range(0, len(bilder) - 1, 2) for b in (bilder[i + 1], bilder[i])] + (bilder[-1:] if len(bilder) % 2 else [])
+    return bilder
+
+
+def pruefe_stapel(cfg, zeit):
+    """`scan.py pruefe <stapel>`: a kept stack judged again as the next redo would, one line of numbers per page beside
+    what was decided then; no text, no title, and nothing changed (the pages are copied into a folder of its own)"""
+    ordner = os.path.join(cfg.data, zeit)
+    try:
+        with open(os.path.join(ordner, "stapel.json")) as f:
+            bilder = json.load(f).get("bilder") or rohseiten(os.path.join(ordner, "roh"), cfg.duplex)
+    except (OSError, ValueError):
+        return "Den Stapel %s gibt es im Archiv nicht (mehr)." % zeit
+    if not bilder or not cfg.duplex:
+        return "Der Stapel %s ist kein beidseitiger Scan: hier gibt es keine Rückseiten zu vergleichen." % zeit
+    try:
+        with open(os.path.join(ordner, "plan.json")) as f:
+            plan = json.load(f)
+    except (OSError, ValueError):
+        plan = {}
+    alt = {(len(bilder) + 1 - s["nr"] if plan.get("umgedreht") else s["nr"]): "leer" if s.get("leer") else "Trennblatt" if s.get("trenner") else "da" for s in plan.get("seiten") or []}
+    zeilen = ["Seite  hell  Papier  Durchschein  Stärke  Marken  eigene  dichteste  Wörter  damals  jetzt"]
+    with tempfile.TemporaryDirectory() as d:
+        pfade = []
+        for i, src in enumerate(vorn_zuerst(cfg, bilder), 1):
+            pfade.append(os.path.join(d, "s-%d%s" % (i, os.path.splitext(src)[1])))
+            shutil.copyfile(src, pfade[-1])
+        for i in range(0, len(pfade), 2):
+            paar = blatt_vergleichen(cfg, *pfade[i:i + 2]) if i + 1 < len(pfade) else ({}, {})
+            for k, pfad in enumerate(pfade[i:i + 2]):
+                s = pruefe_seite(pfad, i + k + 1, **paar[k])
+                m = Befund(**s.mess)
+                jetzt_ = "Trennblatt" if s.trenner else "leer" if s.leer else "fraglich" if s.fraglich else "da"
+                zeilen.append("%5d  %.3f  %.3f  %11.3f  %6.3f  %6d  %6d  %9d  %6d  %6s  %s" % (
+                    s.nr, s.hell, m.grund, m.korr, m.blass, m.marken, m.eigen, m.dicht, s.woerter, alt.get(s.nr, "-"), jetzt_))
+    return "\n".join(zeilen)
+
+
 def nein(text):
     return {"ok": False, "text": text}
 
@@ -1165,6 +1401,8 @@ class Stapel:
     meldung: str = ""              # the last message about it: a reply that quotes it means this stack
     unklar: list = field(default_factory=list)     # the documents nothing gave a title: the person is asked
     bescheid: dict = field(default_factory=dict)   # „Scan fertig“, held until the person can open the documents: seit, seiten, dazu
+    vorher: list = field(default_factory=list)     # a redo: the Paperless ids of the documents it replaces, into the trash once the new ones are there
+    ersetzt: str = ""              # what became of them: weg (in the trash) | da
     umlegen: dict = field(default_factory=dict)    # a change under way: wie (eins | getrennt), neu (its new documents), seit
     umgelegt: str = ""             # "eins": put together after the split, plan.json still holds the split
 
@@ -1183,6 +1421,7 @@ class Dienst:
         self.gepingt = 0           # when the model was last asked whether it answers
         self.uebergabe = {}        # zeit → a stack „nur für mich“ whose documents are not all the person's yet
         self.umlegen = {}          # zeit → a stack being put together or apart, until Paperless has the new and not the old
+        self.ersetzen = {}         # zeit → a stack split again whose earlier documents are still in Paperless
         self.bescheide = {}        # zeit → a stack whose „Scan fertig“ waits until the person can open its documents
         self.markieren = {}        # zeit → a household stack whose documents Paperless has not shown with their id yet (dokumente#15)
         self.letzter_auftrag = {}  # the last order and whether it was taken (dokumente#16): Homes shows a refusal in place
@@ -1370,6 +1609,7 @@ class Dienst:
         self.letzter_auftrag = alt.get("auftrag") or {}
         kaputt = []   # cut off mid-scan or mid-filing, whichever part the status showed
         for pfad in sorted(glob.glob(os.path.join(self.cfg.data, "*", "stapel.json"))):
+            st = None
             try:
                 with open(pfad) as f:
                     raw = json.load(f)
@@ -1384,8 +1624,9 @@ class Dienst:
                     st.phase = "gescannt"
                     self.reihe.append(st)
                 elif raw.get("phase") in ("scannt", "trennt"):
-                    kaputt.append(Stapel(**{k: v for k, v in raw.items() if k in Stapel.__dataclass_fields__}))
-                elif offen(raw) or offen(raw, "ablage") or raw.get("umlegen") or raw.get("bescheid"):
+                    st = Stapel(**{k: v for k, v in raw.items() if k in Stapel.__dataclass_fields__})
+                    kaputt.append(st)
+                elif offen(raw) or offen(raw, "ablage") or raw.get("umlegen") or raw.get("bescheid") or raw.get("vorher"):
                     st = Stapel(**{k: v for k, v in raw.items() if k in Stapel.__dataclass_fields__})
                     if offen(st):
                         self.uebergabe[st.zeit] = st
@@ -1395,6 +1636,8 @@ class Dienst:
                         self.umlegen[st.zeit] = st
                     if st.bescheid:
                         self.bescheide[st.zeit] = st
+                if st and st.vorher:
+                    self.ersetzen[st.zeit] = st
             except (OSError, ValueError, TypeError, AttributeError):
                 continue
         self.reihe.sort(key=lambda st: (st.eingereiht, st.zeit))
@@ -1504,7 +1747,7 @@ class Dienst:
                 self.ordner_stapel(datei)
         if self.faden is None:
             self.arbeiten()
-        if (self.uebergabe or self.markieren or self.umlegen or self.bescheide) and self.now() - self.uebergeben_at >= self.cfg.uebergabe_s:
+        if (self.uebergabe or self.markieren or self.umlegen or self.bescheide or self.ersetzen) and self.now() - self.uebergeben_at >= self.cfg.uebergabe_s:
             self.uebergeben()
         if self.now() - self.aufgeraeumt > 3600:
             self.aufraeumen()
@@ -1641,6 +1884,10 @@ class Dienst:
             stapel.bilder = rohseiten(os.path.join(self.ordner(stapel), "roh"), self.cfg.duplex)
             if stapel.bilder:
                 self.protokoll(stapel, "redo mit %d Rohseiten aus dem Archiv" % len(stapel.bilder))
+        stapel.vorher = sorted({e["id"] for e in stapel.privat + stapel.ablage if e.get("id")} | set(stapel.vorher))
+        stapel.ersetzt = ""
+        if stapel.vorher:
+            self.ersetzen[zeit] = stapel
         stapel.abgelegt, stapel.privat, stapel.ablage, stapel.spaet, stapel.pruefen, stapel.umgelegt, stapel.unklar, stapel.bescheid = [], [], [], False, {}, "", [], {}
         with self.lock:
             self.markieren.pop(zeit, None)
@@ -1904,10 +2151,7 @@ class Dienst:
                 bilder.append(p)
             texte, quellen = [None] * len(bilder), [0] * len(bilder)
         else:
-            roh = list(stapel.bilder)
-            if self.cfg.duplex and self.cfg.back_first:
-                # each sheet comes back first, then front: front first again
-                roh = [b for i in range(0, len(roh) - 1, 2) for b in (roh[i + 1], roh[i])] + (roh[-1:] if len(roh) % 2 else [])
+            roh = vorn_zuerst(self.cfg, stapel.bilder)
             for i, src in enumerate(roh, 1):
                 p = os.path.join(seiten_dir, "s-%d%s" % (i, os.path.splitext(src)[1]))
                 shutil.copyfile(src, p)
@@ -1916,7 +2160,13 @@ class Dienst:
         out = []
         for i, p in enumerate(bilder):
             self.zustand("trennt", "liest Seite %d von %d" % (i + 1, len(bilder)), stapel, seite=i + 1, seiten=len(bilder))
-            out.append(pruefe_seite(p, i + 1, texte[i], quellen[i]))
+            if not original and self.cfg.duplex and i % 2 == 0 and i + 1 < len(bilder):
+                paar = blatt_vergleichen(self.cfg, p, bilder[i + 1])
+            elif i % 2 == 0:
+                paar = {}, {}
+            out.append(pruefe_seite(p, i + 1, texte[i], quellen[i], **paar[i % 2]))
+        for p in glob.glob(os.path.join(seiten_dir, "*.lesen.*")):
+            os.unlink(p)
         gewendet = not original and self.cfg.duplex and verkehrt(out)
         if gewendet:
             # face up for this feeder: the last sheet came first, each front a blank back, so the whole
@@ -2040,6 +2290,10 @@ class Dienst:
             dazu.append("1 Trennblatt erkannt." if len(trenner) == 1 else "%d Trennblätter erkannt." % len(trenner))
         if gewendet:
             dazu.append(lage(self.cfg.scanner))
+        fraglich = [str(s.nr) for s in inhalt if s.fraglich and not s.leer]
+        if fraglich:
+            dazu.append("Seite %s zeigt fast nur, was von der Vorderseite durchscheint; weil noch etwas darauf steht, ist sie dabei." % fraglich[0] if len(fraglich) == 1 else
+                        "Die Seiten %s zeigen fast nur, was von der Vorderseite durchscheint; weil noch etwas darauf steht, sind sie dabei." % ", ".join(fraglich[:8]))
         if hinweis:
             dazu.append(hinweis)
         elif stapel.nachholen:
@@ -2090,6 +2344,8 @@ class Dienst:
         if zweifel_:   # dokumente#12: which ones to look at, rather than the person finding out in Paperless
             zeilen.append("Bitte ansehen, ob richtig getrennt:\n" + "\n".join(zweifel_[:2] + (["… und %d weitere" % (len(zweifel_) - 2)] if len(zweifel_) > 2 else [])))
         zeilen += b["dazu"]
+        if stapel.vorher or stapel.ersetzt:
+            zeilen.append("Die Dokumente vom Trennen davor " + ("liegen im Papierkorb von Paperless." if stapel.ersetzt == "weg" else "sind noch in Paperless."))
         if self.cfg.paperless_url and self.cfg.paperless_token:
             unklar = [i for i, x in enumerate(stapel.abgelegt, 1) if x in stapel.unklar]
             if unklar and n > 1:
@@ -2178,6 +2434,8 @@ class Dienst:
             for zeit in sorted(self.markieren):
                 if zeit in self.markieren:
                     self.haushalt_weiter(self.markieren[zeit])
+            for zeit in sorted(self.ersetzen):
+                self.ersetzen_weiter(self.ersetzen[zeit])
             for zeit in sorted(self.bescheide):
                 self.bescheid_weiter(self.bescheide[zeit])
             for zeit in sorted(self.umlegen):
@@ -2494,6 +2752,34 @@ class Dienst:
         finally:
             self.speichern(stapel)
 
+    def ersetzen_weiter(self, stapel):
+        """a stack split again: once Paperless has every new document, the ones from before go to its trash; while one
+        is missing, or nothing was filed, they stay. Only documents that carry this stack"""
+        eintraege = stapel.privat + stapel.ablage
+        if stapel.phase or stapel.nachholen or offen(stapel) or offen(stapel, "ablage"):
+            return
+        pl, rest = Paperless(self.cfg), []
+        try:
+            feld = self.feld(pl)
+            alle = bool(feld and eintraege) and all(e.get("id") and e.get("wie") != "schon da" for e in eintraege)
+            if alle:
+                neu = {e["id"] for e in eintraege}
+                for i in stapel.vorher:
+                    d = pl.dokument(i) if i not in neu else None
+                    if d and any(c["field"] == feld and c.get("value") == stapel.zeit for c in d.get("custom_fields") or []):
+                        self.wegwerfen(pl, d)
+                        rest += [i] if pl.dokument(i) else []
+            if rest and self.now() - stapel.eingereiht < EIN_TAG:
+                return   # laib's workflow is at it, or Paperless refused: again at the next look
+        except PaperlessWeg as e:
+            log("ersetzen, Stapel %s: %s" % (stapel.zeit, e))
+            return
+        stapel.ersetzt = "weg" if alle and not rest else "da"
+        self.protokoll(stapel, "die %d Dokumente vom Trennen davor: %s" % (len(stapel.vorher), "im Papierkorb" if stapel.ersetzt == "weg" else "bleiben"))
+        stapel.vorher = []
+        self.ersetzen.pop(stapel.zeit, None)
+        self.speichern(stapel)
+
     def umlegen_ablegen(self, pl, stapel):
         """the new documents into Paperless; True once it has every one"""
         u, plan, tag = stapel.umlegen, None, None
@@ -2643,7 +2929,7 @@ class Dienst:
         for pfad in glob.glob(os.path.join(self.cfg.data, "*")):
             zeit = os.path.basename(pfad)
             if (not ZEIT.match(zeit) or (self.offen and self.offen.zeit == zeit) or self.status.get("stapel") == zeit
-                    or zeit in self.nachholen or zeit in self.uebergabe or zeit in self.markieren or zeit in self.umlegen or zeit in self.bescheide
+                    or zeit in self.nachholen or zeit in self.uebergabe or zeit in self.markieren or zeit in self.umlegen or zeit in self.bescheide or zeit in self.ersetzen
                     or any(st.zeit == zeit for st in self.reihe) or (self.in_arbeit and self.in_arbeit.zeit == zeit)):
                 continue
             try:
@@ -2878,8 +3164,11 @@ def main(argv):
             json.dump({"aktion": "redo", "stapel": argv[2], "von": "cli"}, f)
         os.rename(ziel + ".tmp", ziel)
         return 0
+    if argv[1:2] == ["pruefe"] and len(argv) == 3 and ZEIT.match(argv[2]):
+        print(pruefe_stapel(cfg, argv[2]))
+        return 0
     if argv[1:]:
-        print("usage: scan.py [redo <JJJJ-MM-TTThh-mm-ss>]", file=sys.stderr)
+        print("usage: scan.py [redo <JJJJ-MM-TTThh-mm-ss> | pruefe <JJJJ-MM-TTThh-mm-ss>]", file=sys.stderr)
         return 1
     for d in (cfg.data, cfg.eingang):
         os.makedirs(d, exist_ok=True)

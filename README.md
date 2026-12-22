@@ -189,6 +189,28 @@ the stack is kept (`SCAN_KEEP_DAYS`). Paperless' own merge
 (`bulk_edit merge`) is not used: it takes only documents its user owns, and
 only what is still there of them, and deletes them on its own.
 
+**A back that only shows the front through is no page.** A sheet's two
+sides are compared as pictures (`vergleichen`, `blatt_vergleichen`, at 100
+dpi): each side's paper is evened out (a feeder's second sensor may come out
+~15 % darker, which kept its backs from every rule for blank pages), the
+other side is mirrored and laid over it (up to 10 mm and 1° off), and what it
+explains, paler and blurred, does not count. Left over at least a digit's
+worth within 4 mm: the side has marks of its own and stays, whatever the
+model says; nothing left over: it is blank, however many words an OCR reads
+in it. A side kept for a few marks beside a show-through is named in the
+message. Left alone: the sheet's edge (4 mm), a streak down the whole page,
+punched holes, and a page with too much dark for print (a photo). A kept
+page is filed with white paper, its marks as strong as they were, pale ones
+too; what shines through is removed only for the OCR. `roh/` keeps the raw
+pages. Scanner runs only: a file from the inbox does not say which pages
+share a sheet.
+
+`python3 /opt/scan.py pruefe <stapel>` judges a kept stack again and prints
+numbers per page (brightness, paper, correlation, strength, marks, its own,
+OCR words, then and now); no text, and nothing changes. `redo` uses the new
+rules, and once Paperless has the new documents, those of the split before go
+to its trash.
+
 **„Scan fertig“ says what the person can open.** The message waits until every
 document is open to them (`wie`: `da`; the household's, theirs, or shown to
 them), another person's (`fremd`) or gone (`weg`), at most ten minutes; then
