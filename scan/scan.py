@@ -2750,10 +2750,10 @@ class Dienst:
         every new document is there, the old ones stay as they are"""
         u, pl = stapel.umlegen, Paperless(self.cfg)
         try:
-            if offen(stapel) or offen(stapel, "ablage"):
-                return   # Paperless is still reading the stack's own documents
             if not all(e.get("gegeben") for e in u["neu"]) and self.now() - u["seit"] > EIN_TAG:
                 return self.umlegen_schief(pl, stapel)
+            if offen(stapel) or offen(stapel, "ablage"):
+                return   # Paperless is still reading the stack's own documents
             if not self.umlegen_ablegen(pl, stapel):
                 return
             alt = self.jetzige(pl, stapel)
@@ -2781,7 +2781,8 @@ class Dienst:
         """a stack split again: once Paperless has every new document, the ones from before go to its trash; while one
         is missing, or nothing was filed, they stay. Only documents that carry this stack"""
         eintraege = stapel.privat + stapel.ablage
-        if stapel.phase or stapel.nachholen or offen(stapel) or offen(stapel, "ablage"):
+        spaet = self.now() - stapel.eingereiht >= EIN_TAG   # no longer: until then no new document is evaluated
+        if stapel.phase or stapel.nachholen or (offen(stapel) or offen(stapel, "ablage")) and not spaet:
             return
         pl, rest = Paperless(self.cfg), []
         try:
@@ -2794,7 +2795,7 @@ class Dienst:
                     if d and any(c["field"] == feld and c.get("value") == stapel.zeit for c in d.get("custom_fields") or []):
                         self.wegwerfen(pl, d)
                         rest += [i] if pl.dokument(i) else []
-            if rest and self.now() - stapel.eingereiht < EIN_TAG:
+            if rest and not spaet:
                 return   # laib's workflow is at it, or Paperless refused: again at the next look
         except PaperlessWeg as e:
             log("ersetzen, Stapel %s: %s" % (stapel.zeit, e))
