@@ -1892,7 +1892,7 @@ class Rueckseiten(unittest.TestCase):
         cls.vorn = gescannt(cls.vorne)
 
     def befund(self, hinten, vorn=None):
-        return scan.vergleichen(hinten, vorn or self.vorn, 200)
+        return scan.vergleichen(hinten, [(1, True, vorn or self.vorn)], 200)
 
     def test_only_show_through_is_blank_however_dark_shifted_or_turned(self):
         leer_ = papierseite()
@@ -1922,6 +1922,22 @@ class Rueckseiten(unittest.TestCase):
         self.assertTrue(self.befund(gescannt(zwei, self.vorne, stark=0.25, papier=0.82))[0].sicher)
         e, _, _ = self.befund(self.vorn, gescannt(papierseite(), self.vorne, stark=0.3, papier=0.82))
         self.assertTrue(e.sicher, e)
+
+    def test_two_like_forms_in_a_row_never_delete_each_other(self):
+        """not mirrored is no evidence: the same form twice, one of them pale, by the count its sheet's other side or not"""
+        for grau in (20, 175):
+            zweites = gescannt(papierseite(brief_malen(1, grau=grau)), saat=2)
+            for blatt in (True, False):
+                e = scan.vergleichen(zweites, [(-1, blatt, self.vorn), (1, not blatt, self.vorn)], 200)[0]
+                self.assertEqual((e.zu, e.sicher), (0, True), (grau, blatt, e))
+
+    def test_the_page_before_or_after_is_the_other_side_whichever_fits(self):
+        durch, fremd = gescannt(papierseite(), self.vorne, stark=0.3, papier=0.82), gescannt(papierseite(brief_malen(5)))
+        for andere, zu in (([(-1, True, self.vorn), (1, False, fremd)], -1), ([(-1, True, fremd), (1, False, self.vorn)], 1), ([(-1, False, self.vorn)], -1)):
+            e = scan.vergleichen(durch, andere, 200)[0]
+            self.assertEqual((e.leer, e.zu), (True, zu), e)
+        e = scan.vergleichen(durch, [(-1, True, fremd), (1, False, fremd)], 200)[0]
+        self.assertFalse(e.leer, "a show-through of no page beside it is no evidence")
 
     def test_coloured_paper_is_blank_a_photo_is_not(self):
         self.assertTrue(self.befund(gescannt(papierseite(), papier=0.6))[0].leer)
@@ -1989,6 +2005,24 @@ class Rueckseite(unittest.TestCase):
         d.tick()
         self.assertIn("Seite 4 zeigt fast nur, was von der Vorderseite durchscheint; weil noch etwas darauf steht, ist sie dabei.", self.meldungen[-1][1])
 
+    def test_either_order_and_a_missing_side_find_the_other_side(self):
+        eins, zwei = papierseite(brief_malen(1)), papierseite(brief_malen(2))
+        b1, f1, b2, f2 = (gescannt(papierseite(), eins, stark=0.3, papier=0.82), gescannt(eins), gescannt(papierseite(), zwei, stark=0.3, papier=0.82), gescannt(zwei))
+        for back_first, stapel, leer_ in ((True, [b1, f1, b2, f2], [2, 4]), (False, [f1, b1, f2, b2], [2, 4]),
+                                          (True, [f1, b1, f2, b2], [2, 4]),          # laid in the other way than the box is set to: turned round (#808)
+                                          (True, [f1, b2, f2, f1], [1]),             # a side lost: the count pairs f1 with b2
+                                          (True, [f1, f1, f2, f2], [])):             # like forms in a row
+            self.setUp()
+            self.cfg.dpi, self.cfg.back_first = 200, back_first
+            self.runs((stapel, "scanimage: sane_start: Document feeder out of documents"))
+            scan.ocr, scan.osd = lambda pfad: "Wort " * 60, lambda pfad: (0, 0.0)
+            d = scan.Dienst(self.cfg)
+            d.verarbeiten = lambda st, frage=None, v=d.verarbeiten: v(st, lambda m: json.dumps({"seiten": [{"seite": 1, "neu": True}]}))
+            self.auftrag(d, "start", person="papa")
+            self.assertEqual([s["nr"] for s in self.plan()["seiten"] if s["leer"]], leer_, (back_first, leer_))
+            self.tearDown()
+        self.setUp()
+
     def test_a_redo_uses_the_rule_and_replaces_the_documents_of_the_split_before(self):
         d = self.stapel()
         echt, scan.vergleichen = scan.vergleichen, lambda *a: None   # as it was before
@@ -2039,7 +2073,7 @@ class Rueckseite(unittest.TestCase):
         zeilen = text.splitlines()[1:]
         self.assertEqual([z.split()[-1] for z in zeilen], ["da", "leer", "da", "fraglich"])
         for z in zeilen:
-            self.assertRegex(z, r"^\s*\d+(\s+-?[\d.]+){8}\s+(da|leer)\s+(da|leer|fraglich)$")
+            self.assertRegex(z, r"^\s*\d+(\s+-?[\d.]+){9}\s+(da|leer)\s+(da|leer|fraglich)$")
         self.assertNotIn("Wort ", text)
         self.assertIn("gibt es im Archiv nicht", scan.pruefe_stapel(self.cfg, "2020-01-01T00-00-00"))
 
