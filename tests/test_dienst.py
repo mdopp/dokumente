@@ -57,6 +57,20 @@ class Basis(unittest.TestCase):
                     }
         scan.AUSWERTUNG.clear()
 
+    def laufen(self, a):
+        """the loop in its thread, ended with the test: left running it printed into the next tests' output"""
+        faden = threading.Thread(target=a.schleife, daemon=True)
+
+        def ende():
+            def halt(*_):
+                raise SystemExit
+            a.faellig = halt
+            a.wach.set()
+            faden.join(10)
+            self.assertFalse(faden.is_alive())
+        self.addCleanup(ende)
+        faden.start()
+
     def laeufe(self):
         try:
             return int(Path(self.zaehler).read_text() or 0)
@@ -84,7 +98,7 @@ class Hook(Basis):
         a = dienst.Auswertung(self.env)
         srv = dienst.lausche(a, {**self.env, "DOKUMENTE_WEBHOOK_TOKEN": "wt", "DOKUMENTE_LISTEN": "127.0.0.1:0"})
         self.addCleanup(srv.shutdown)
-        threading.Thread(target=a.schleife, daemon=True).start()
+        self.laufen(a)
         port = srv.server_port
         for _ in range(5):   # 5 documents of one stack, one after another
             self.assertEqual(self.post(port, "wt"), 202)
@@ -121,7 +135,7 @@ class Hook(Basis):
 class Lauf(Basis):
     def test_hourly_without_a_hook(self):
         a = dienst.Auswertung({**self.env, "AUSWERTUNG_STUENDLICH_S": "0.3"})
-        threading.Thread(target=a.schleife, daemon=True).start()
+        self.laufen(a)
         self.assertTrue(self.warte(lambda: scan.AUSWERTUNG.get("zustand") == "fertig"))
         self.assertEqual(scan.AUSWERTUNG["anlass"], "stündlich")
         self.assertTrue(scan.AUSWERTUNG["detail"].startswith("Ausgewertet. Gelesen:"))
