@@ -439,7 +439,7 @@ NUMMER = re.compile(r"\b(?:Rech(?:nung)?s?|Beleg|Angebots?|Bescheid|Liefer(?:sch
 
 # what tells two documents of one sender apart (#808): a document's own number, else its date;
 # never a customer, object or district number, which every letter of that sender carries
-BELEGNR = re.compile(r"\b(Rech(?:nung)?s?|Beleg|Angebots?|\w*bescheid|Liefer(?:schein)?|Gutschrift|(?:PA\s*/\s*)?LS)[\s.-]*(?:Nr|Nummer)\b\.?\.?"
+BELEGNR = re.compile(r"\b(Rech(?:nung)?s?|Beleg|Angebots?|Antrags?|\w*bescheid|Liefer(?:schein)?|Gutschrift|(?:PA\s*/\s*)?LS)[\s.-]*(?:Nr|Nummer)\b\.?\.?"
                      r"(?:\s*[:#]?\s*([A-Z]{0,3}\d[\d/.-]*\d|\d))?|\b(Rechnung)\s+(\d{3,})\b", re.I)
 TAG = re.compile(r"\b(\d{1,2})\s?\.\s?(\d{1,2})\s?\.\s?(\d{4}|\d{2})\b")
 
@@ -472,6 +472,20 @@ def briefkopf(text):
         return -1
     kopf = "\n".join((text or "").splitlines()[:40])
     return 1 if ANSCHRIFT.search(kopf) and (DATUM.search(kopf) or NUMMER.search(kopf)) else 0
+
+
+ZAEHLUNG = re.compile(r"\b(?:Seite|Blatt)\s*(\d{1,2})\s*(?:von|/)\s*(\d{1,2})\b", re.I)
+
+
+def zaehlt_weiter(davor, seite):
+    """the page counts on from the one right before it: „Seite 3 von 6“ after „Seite 2 von 6“, the same total"""
+    a, b = ZAEHLUNG.search(davor or ""), ZAEHLUNG.search(seite or "")
+    return bool(a and b) and a.group(2) == b.group(2) and int(b.group(1)) == int(a.group(1)) + 1
+
+
+def neuer_brief(seite, dok):
+    """a letterhead page on a day of its own: a letter that only quotes the document's number"""
+    return bool(seite[0] and dok[0] and not seite[0] & dok[0])
 
 
 def json_aus(text):
@@ -539,13 +553,15 @@ def laeufe(seiten, flags, meta):
             continue
         kopf, k = briefkopf(s.text), kennung(s.text)
         fremd = bool(docs) and anderer(absender, docs[-1].absender)
-        if docs and kopf < 0:
+        if docs and not fremd and zaehlt_weiter(docs[-1].seiten[-1].text, s.text):
+            neu = False   # „Seite 3 von 6“ after „Seite 2 von 6“: one form, whatever dates and headings its pages carry
+        elif docs and kopf < 0:
             # a page two: of this document, unless the model starts one here on other dates and numbers,
             # or names another sender (dokumente#12: the Klinikum's page among the clinic's)
             neu = fremd or (neu and anders(k, ken))
         elif docs and kopf > 0 and (anders(k, ken) or fremd):
             neu = True
-        elif docs and neu and not fremd and kopf >= 0 and teilt(s.text, ken):
+        elif docs and neu and not fremd and kopf >= 0 and teilt(s.text, ken) and not (kopf > 0 and "antr" in ken[2] and neuer_brief(k, ken)):
             # one document over several sheets, each with its head and the same number (dokumente#2:
             # Krapp's delivery note, „Blatt“ 1-4, PA/LS-Nr. 251466 on every front)
             neu = False

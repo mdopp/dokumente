@@ -156,6 +156,11 @@ In the status, beside what was there:
 - `warten`: the queue, `[{"stapel", "person", "fuer", "quelle", "seiten"?,
   "datei"?, "seit"}]`, first in line first.
 
+**A form whose pages count on is one document**: „Seite 3 von 6“ right behind
+„Seite 2 von 6“ of the same sender continues it, whatever dates and headings
+it has; pages naming one `Antragsnummer` stay together too, but for a letter
+with its own letterhead and another date.
+
 **A doubtful split is named** (#12). Each document a split makes is a run of
 pages in reading order: a page only ever extends the document of the page
 right before it (the one move left: a page one found right behind its page
