@@ -53,7 +53,7 @@ Stdlib only, apart from Pillow and img2pdf for images and PDFs and libzbar
 (scanimage, tesseract, pdftoppm, pdftotext, qpdf) come with the image
 (scan/Containerfile).
 """
-import concurrent.futures, ctypes, datetime, glob, hashlib, http.client, ipaddress, json, os, re, shutil, socket, ssl, subprocess, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
+import collections, concurrent.futures, ctypes, datetime, glob, hashlib, http.client, ipaddress, json, os, re, shutil, socket, ssl, subprocess, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 from dataclasses import dataclass, field
 
 ZEIT = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$")
@@ -66,6 +66,8 @@ FAST_HELL = 0.88    # no text at all from here up: blank (#808), a photo is dark
 GLEICHMAESSIG = 12  # no text and this little spread of grey: a blank back of coloured paper, however dark (dokumente#2: 8-9)
 FENSTER, SCHRITT, AB_FENSTER = 30, 25, 40   # big stacks go to the model in overlapping windows
 KLEIN = 8           # pages a window's answer left out twice: asked again in pieces this big (dokumente#12)
+MIT_LINK = 3        # so many documents get a link each, more one link to the stack's list
+BESCHEID_SPAETESTENS = 600       # „Scan fertig“ waits this long for the documents to be open to the person
 LISTE, KURZ = 6, 70  # documents a message names before „… und 3 weitere“, and how much of each title
 LANG = 6            # a document this long whose pages hardly say they go on: the person is asked to check it
 EPSON2 = 1865       # the epson2 backend's network port (#589)
@@ -389,23 +391,24 @@ class Dokument:
     absender: str = ""
     datum: str = ""
     titel: str = ""
+    unklar: bool = False     # no title a person would search for: the closing message asks
     pruefen: str = ""        # why its split is doubtful (dokumente#12): the closing message names it
 
 
 ANWEISUNG = """Du trennst einen gescannten Papierstapel in einzelne Dokumente. Du bekommst den OCR-Text jeder Seite in der Reihenfolge des Stapels.
 
 Für jede Seite:
-- neu: true, wenn auf dieser Seite ein neues Dokument beginnt (ein neuer Brief, eine neue Rechnung, ein neuer Bescheid). Derselbe Absender schreibt oft mehrere Dokumente, im Stapel direkt hintereinander: jede Seite mit eigenem Datum und eigener Rechnungs-, Bescheid-, Beleg- oder Angebotsnummer ist neu, auch wenn der Absender derselbe ist wie davor. Ein Anschreiben, das Anlagen nennt, ist ein eigenes Dokument; jede Anlage mit eigenem Briefkopf, Datum oder eigener Nummer ist wieder neu. Nicht neu ist nur eine echte Folgeseite ohne neues Datum und ohne neue Nummer („Seite 2 von 3“, AGB, Überweisungsträger, eine Liste, die weiterläuft). Ein anderer Absender ist ein starker Hinweis auf ein neues Dokument, aber kein Beweis.
+- neu: true, wenn auf dieser Seite ein neues Dokument beginnt (ein neuer Brief, eine neue Rechnung, ein neuer Bescheid). Derselbe Absender schreibt oft mehrere Dokumente, im Stapel direkt hintereinander: jede Seite mit eigenem Datum und eigener Rechnungs-, Bescheid-, Beleg- oder Angebotsnummer ist neu, auch wenn der Absender derselbe ist wie davor. Ein Anschreiben, das Anlagen nennt, ist ein eigenes Dokument; jede Anlage mit eigenem Briefkopf, Datum oder eigener Nummer ist wieder neu. Eine Seite „Anlage“ oder „beigelegte …“ ohne eigenen Briefkopf gehört zum Dokument davor. Nicht neu ist nur eine echte Folgeseite ohne neues Datum und ohne neue Nummer („Seite 2 von 3“, AGB, Überweisungsträger, eine Liste, die weiterläuft). Ein anderer Absender ist ein starker Hinweis auf ein neues Dokument, aber kein Beweis.
 - leer: true nur für eine Seite ohne Inhalt (Rauschen, durchscheinende Schrift der Rückseite).
-- absender: kurz, wer die Seite geschrieben hat.
+- absender: kurz, wer die Seite geschrieben hat; leer, wenn es nicht dasteht, nie „unbekannt“.
 - grund: ein kurzer Satz, warum neu oder nicht.
 
 Für jedes Dokument, das du mit neu beginnst:
 - erste_seite: die Nummer der Seite, auf der es beginnt
 - art: Rechnung, Brief, Bescheid, Vertrag, Kontoauszug, Bescheinigung …
-- absender: kurz, z. B. „Stadtwerke“ oder „Finanzamt Osnabrück“
+- absender: kurz, z. B. „Stadtwerke“ oder „Finanzamt Osnabrück“; leer, wenn er nicht dasteht, nie „unbekannt“
 - datum: das Datum des Schreibens als JJJJ-MM-TT, JJJJ-MM wenn nur Monat und Jahr dastehen („Dezember 2007“), leer wenn keins zu sehen ist
-- titel: kurz und deutsch, ohne Absender und Datum, z. B. „Rechnung Schornsteinfeger 2023“ oder „Jährliche Wertmitteilung Fondspolice“, nie nur „Dokument“
+- titel: womit eine Person es später sucht: worum es geht, in Alltagsworten, und was es ist, z. B. „Kfz-Versicherung Antrag“, „Rechnung Schornsteinfeger 2023“ oder „Jährliche Wertmitteilung Fondspolice“; kurz und deutsch, ohne Absender und Datum, nie die Überschrift eines Formulars, nie nur „Dokument“ oder „Verschiedene Daten“; leer, wenn du es nicht erkennst
 
 Die erste Seite des Auszugs ist immer neu. Antworte nur mit JSON in genau dieser Form:
 {"seiten":[{"seite":1,"neu":true,"leer":false,"absender":"…","grund":"…"}],"dokumente":[{"erste_seite":1,"art":"…","absender":"…","datum":"JJJJ-MM-TT","titel":"…"}]}"""
@@ -415,9 +418,9 @@ BENENNEN = """Du bekommst den OCR-Text eines gescannten Dokuments, Seite für Se
 
 Bestimme:
 - art: Rechnung, Brief, Bescheid, Vertrag, Kontoauszug, Bescheinigung …
-- absender: kurz, z. B. „Stadtwerke“ oder „Finanzamt Osnabrück“
+- absender: kurz, z. B. „Stadtwerke“ oder „Finanzamt Osnabrück“; leer, wenn er nicht dasteht, nie „unbekannt“
 - datum: das Datum des Schreibens als JJJJ-MM-TT, JJJJ-MM wenn nur Monat und Jahr dastehen („Dezember 2007“), leer wenn keins zu sehen ist
-- titel: kurz und deutsch, ohne Absender und Datum, z. B. „Rechnung Schornsteinfeger 2023“ oder „Jährliche Wertmitteilung Fondspolice“, nie nur „Dokument“
+- titel: womit eine Person es später sucht: worum es geht, in Alltagsworten, und was es ist, z. B. „Kfz-Versicherung Antrag“, „Rechnung Schornsteinfeger 2023“ oder „Jährliche Wertmitteilung Fondspolice“; kurz und deutsch, ohne Absender und Datum, nie die Überschrift eines Formulars, nie nur „Dokument“ oder „Verschiedene Daten“; leer, wenn du es nicht erkennst
 
 Antworte nur mit JSON in genau dieser Form:
 {"art":"…","absender":"…","datum":"JJJJ-MM-TT","titel":"…"}"""
@@ -518,9 +521,47 @@ def entscheidungen(antwort, teil):
     return seiten, dokumente
 
 
+NIEMAND = re.compile(r"\W*(?:unbekannte?r?(?:\s+absender)?|unknown|unleserlich|nicht\s+\w+|keine?\s+(?:angabe|absender)\w*|n\.?/?a\.?)?\W*", re.I)
+# titles that say nothing a person would search for
+LEERER_TITEL = re.compile(r"\W*(?:(?:verschiedene|diverse|sonstige|unbekannt)\w*\b.*|(?:dokument|daten|unterlagen|formular|seite|text|schreiben|anlage)[\W\d]*)?", re.I | re.S)
+# a page that says it is enclosed: „Anlage 2 zum Antrag“, „Beigelegte Auswertung“ (never „Anlagen: …“ under a letter)
+BEIGELEGT = re.compile(r"(?im)\A(?:.*\n){0,5}?\W{0,3}(?:(?:beigelegt|beigefügt|beiliegend)e?[rsn]?\s+\w+|(?:Anlage|Anhang|Beiblatt)\b(?!\s*:))")
+SPARTE = re.compile(r"\b(Kfz|Kraftfahrt|Kraftfahrzeug|Auto|Hausrat|Wohngebäude|Privathaftpflicht|Haftpflicht|Rechtsschutz|Unfall|Lebens|Risikolebens|"
+                    r"Berufsunfähigkeits|Kranken|Krankenzusatz|Zahnzusatz|Reise|Tierkranken|Pflege)[\s-]*versicherung", re.I)
+
+
+def bekannt(absender):
+    """a sender the model named, "" for „Unbekannt“ and its like: that names nobody, so it is no other sender either"""
+    return "" if NIEMAND.fullmatch(absender or "") else absender
+
+
+def sache(d):
+    """the kind of insurance an insurer's paper is about, „Kfz-Versicherung“, when its pages say it and its title does
+    not; "" otherwise. The word a person searches for stood on every page and in no title. Only the insurer's own
+    papers: a craftsman's invoice names his liability insurance too"""
+    if not re.search(r"versicher|assekuranz", d.absender + " " + d.titel, re.I):
+        return ""
+    zahl = collections.Counter({"kraftfahrt": "kfz", "kraftfahrzeug": "kfz", "auto": "kfz"}.get(w.lower(), w.lower())
+                               for s in d.seiten for w in SPARTE.findall(s.text or ""))
+    wort, n = (zahl.most_common(1) or [("", 0)])[0]
+    if n < 2 or wort in d.titel.lower():
+        return ""
+    return "Kfz-Versicherung" if wort == "kfz" else wort.capitalize() + "versicherung"
+
+
+def sprechend(d):
+    """the document's sender and title as a person would search for them; unklar when nothing says what it is: then the
+    closing message asks, rather than a title being made up"""
+    d.absender = bekannt(d.absender)
+    if LEERER_TITEL.fullmatch(d.titel):
+        d.titel = ""
+    d.titel = " ".join(x for x in (sache(d), d.titel or (d.art if sache(d) else "")) if x)
+    d.unklar = not d.titel
+
+
 def wer(absender):
     """a sender as the model wrote it, comparable: lower case, letters and digits only, no legal form"""
-    w = re.sub(r"[^a-z0-9äöüß]+", " ", (absender or "").casefold())
+    w = re.sub(r"[^a-z0-9äöüß]+", " ", bekannt(absender).casefold())
     w = re.sub(r"\b(gmbh|ag|kg|co|mbh|ug|e ?k|ohg|gbr|se)\b", " ", w)
     return " ".join(w.split())
 
@@ -558,6 +599,8 @@ def laeufe(seiten, flags, meta):
         fremd = bool(docs) and anderer(absender, docs[-1].absender)
         if docs and not fremd and zaehlt_weiter(docs[-1].seiten[-1].text, s.text):
             neu = False   # „Seite 3 von 6“ after „Seite 2 von 6“: one form, whatever dates and headings its pages carry
+        elif docs and neu and not fremd and kopf <= 0 and BEIGELEGT.match(s.text or "") and not (k[1] and ken[1] and not k[1] & ken[1]):
+            neu = False   # „Beigelegte Auswertung“, „Anlage 2“ without a letterhead: of the document it lies behind
         elif docs and kopf < 0:
             # a page two: of this document, unless the model starts one here on other dates and numbers,
             # or names another sender (dokumente#12: the Klinikum's page among the clinic's)
@@ -1041,6 +1084,11 @@ class Paperless:
         self.anfrage("PATCH", "/api/documents/%d/" % doc, {"owner": besitzer, "set_permissions": rechte})
 
 
+def sichtbar(d, wem):
+    """whether the Paperless user wem can open the document: the household's (nobody's), theirs, or shown to them"""
+    return wem is not None and (d.get("owner") in (None, wem) or wem in (((d.get("permissions") or {}).get("view") or {}).get("users") or []))
+
+
 def nein(text):
     return {"ok": False, "text": text}
 
@@ -1115,6 +1163,8 @@ class Stapel:
     wie: str = ""                  # "eins": the whole stack is one document (chosen at the start), "": the box splits it
     titel: str = ""                # its title, when the person gave one with „eins“
     meldung: str = ""              # the last message about it: a reply that quotes it means this stack
+    unklar: list = field(default_factory=list)     # the documents nothing gave a title: the person is asked
+    bescheid: dict = field(default_factory=dict)   # „Scan fertig“, held until the person can open the documents: seit, seiten, dazu
     umlegen: dict = field(default_factory=dict)    # a change under way: wie (eins | getrennt), neu (its new documents), seit
     umgelegt: str = ""             # "eins": put together after the split, plan.json still holds the split
 
@@ -1133,6 +1183,7 @@ class Dienst:
         self.gepingt = 0           # when the model was last asked whether it answers
         self.uebergabe = {}        # zeit → a stack „nur für mich“ whose documents are not all the person's yet
         self.umlegen = {}          # zeit → a stack being put together or apart, until Paperless has the new and not the old
+        self.bescheide = {}        # zeit → a stack whose „Scan fertig“ waits until the person can open its documents
         self.markieren = {}        # zeit → a household stack whose documents Paperless has not shown with their id yet (dokumente#15)
         self.letzter_auftrag = {}  # the last order and whether it was taken (dokumente#16): Homes shows a refusal in place
         self.stapel_feld, self.feld_gefragt = 0, -3600   # Paperless' „Stapel“ field id, asked once; while missing, hourly
@@ -1334,7 +1385,7 @@ class Dienst:
                     self.reihe.append(st)
                 elif raw.get("phase") in ("scannt", "trennt"):
                     kaputt.append(Stapel(**{k: v for k, v in raw.items() if k in Stapel.__dataclass_fields__}))
-                elif offen(raw) or offen(raw, "ablage") or raw.get("umlegen"):
+                elif offen(raw) or offen(raw, "ablage") or raw.get("umlegen") or raw.get("bescheid"):
                     st = Stapel(**{k: v for k, v in raw.items() if k in Stapel.__dataclass_fields__})
                     if offen(st):
                         self.uebergabe[st.zeit] = st
@@ -1342,6 +1393,8 @@ class Dienst:
                         self.markieren[st.zeit] = st
                     if st.umlegen:
                         self.umlegen[st.zeit] = st
+                    if st.bescheid:
+                        self.bescheide[st.zeit] = st
             except (OSError, ValueError, TypeError, AttributeError):
                 continue
         self.reihe.sort(key=lambda st: (st.eingereiht, st.zeit))
@@ -1451,7 +1504,7 @@ class Dienst:
                 self.ordner_stapel(datei)
         if self.faden is None:
             self.arbeiten()
-        if (self.uebergabe or self.markieren or self.umlegen) and self.now() - self.uebergeben_at >= self.cfg.uebergabe_s:
+        if (self.uebergabe or self.markieren or self.umlegen or self.bescheide) and self.now() - self.uebergeben_at >= self.cfg.uebergabe_s:
             self.uebergeben()
         if self.now() - self.aufgeraeumt > 3600:
             self.aufraeumen()
@@ -1588,9 +1641,10 @@ class Dienst:
             stapel.bilder = rohseiten(os.path.join(self.ordner(stapel), "roh"), self.cfg.duplex)
             if stapel.bilder:
                 self.protokoll(stapel, "redo mit %d Rohseiten aus dem Archiv" % len(stapel.bilder))
-        stapel.abgelegt, stapel.privat, stapel.ablage, stapel.spaet, stapel.pruefen, stapel.umgelegt = [], [], [], False, {}, ""
+        stapel.abgelegt, stapel.privat, stapel.ablage, stapel.spaet, stapel.pruefen, stapel.umgelegt, stapel.unklar, stapel.bescheid = [], [], [], False, {}, "", [], {}
         with self.lock:
             self.markieren.pop(zeit, None)
+            self.bescheide.pop(zeit, None)
             self.nachholen.pop(zeit, None)
         self.einreihen(stapel)
 
@@ -1934,6 +1988,9 @@ class Dienst:
                 for s in inhalt:
                     s.leer, s.warum = False, ""
                 docs, leer_modell = [Dokument(seiten=inhalt, titel="Stapel unsortiert")], []
+        for d in docs:
+            if d.titel not in ("Stapel unsortiert", stapel.titel) or not d.titel:
+                sprechend(d)
         for alt in glob.glob(os.path.join(self.ordner(stapel), "modell-*.json")):
             os.unlink(alt)   # a redo's answers, not the last run's
         for r in roh:   # the model's answers as they came, beside the plan: a wrong split can be read (#808)
@@ -1969,6 +2026,8 @@ class Dienst:
                 ablegen(self.cfg, pdf, name)
                 os.unlink(pdf)
             stapel.abgelegt.append(name)
+            if d.unklar:
+                stapel.unklar.append(name)
             if d.pruefen:
                 stapel.pruefen[name] = d.pruefen
             self.speichern(stapel)
@@ -1976,39 +2035,110 @@ class Dienst:
         if stapel.fuer:
             self.privat_weiter(stapel)   # every upload now; Paperless files them, the loop gives them to the person
         leer = len(seiten) - len(inhalt) - len(trenner) + len(leer_modell)
-        titel = [kurz(self.dokument(stapel, n)["titel"]) for n in stapel.abgelegt]
-        # bote-notify cuts a message at 1000 characters: the line how to put it right must not be what goes
-        liste = "\n".join(["- " + t for t in titel[:LISTE]] + (["… und %d weitere" % (len(titel) - LISTE)] if len(titel) > LISTE else []))
-        zahl = anzahl(len(docs), "Dokument", "Dokumente")
+        dazu = []
+        if trenner:
+            dazu.append("1 Trennblatt erkannt." if len(trenner) == 1 else "%d Trennblätter erkannt." % len(trenner))
+        if gewendet:
+            dazu.append(lage(self.cfg.scanner))
+        if hinweis:
+            dazu.append(hinweis)
+        elif stapel.nachholen:
+            dazu.append("Das Trennen ist nachgeholt.")
+        stapel.nachholen = {}
         seiten_text = anzahl(len(seiten), "Seite", "Seiten") + (", %d leer entfernt" % leer if leer else "")
         draussen = [e for e in stapel.privat if not e.get("hochgeladen")]
-        if not stapel.fuer:
-            text = "Scan fertig: %s in Paperless (%s).\n%s" % (zahl, seiten_text, liste)
-        elif not draussen:
-            text = ("Scan fertig: %s nur für dich in Paperless (%s).\n%s\nAndere in der Familie sehen das nicht; wer in Paperless "
-                    "Administrator ist, sieht alle Dokumente." % (zahl, seiten_text, liste))
-        else:
-            stapel.spaet = True
-            text = ("Scan gelesen: %s nur für dich (%s).\n%s\n"
-                    "Paperless antwortet gerade nicht, %d davon sind noch nicht dort. Sie liegen sicher im Archiv und niemand sonst sieht sie; "
-                    "ich lege sie ab, sobald Paperless wieder antwortet, und sage dir dann Bescheid."
-                    % (zahl, seiten_text, liste, len(draussen)))
-        if trenner:
-            text += "\n" + ("1 Trennblatt erkannt." if len(trenner) == 1 else "%d Trennblätter erkannt." % len(trenner))
-        if gewendet:
-            text += "\n" + lage(self.cfg.scanner)
-        if stapel.pruefen:
-            # dokumente#12: say which documents to look at, rather than the person finding out in Paperless
-            unklar = ["- %s: %s" % (kurz(self.dokument(stapel, n)["titel"]), g) for n, g in stapel.pruefen.items()]
-            text += "\nBitte ansehen, ob richtig getrennt:\n" + "\n".join(unklar[:2] + (["… und %d weitere" % (len(unklar) - 2)] if len(unklar) > 2 else []))
-        if hinweis:
-            text += "\n" + hinweis
-        elif stapel.nachholen:
-            text += "\nDas Trennen ist nachgeholt."
+        stapel.spaet = bool(draussen)
+        stapel.bescheid = {"seit": self.now(), "seiten": seiten_text, "dazu": dazu}
+        text = self.bescheid_text(stapel)
+        if draussen:
+            text = text.replace("Scan fertig:", "Scan gelesen:", 1) + (
+                "\nPaperless antwortet gerade nicht, %d davon sind noch nicht dort. Sie liegen sicher im Archiv und niemand sonst sieht sie; "
+                "ich lege sie ab, sobald Paperless wieder antwortet, und sage dir dann Bescheid." % len(draussen))
+        if draussen or not self.cfg.paperless_url or not self.cfg.paperless_token:
+            stapel.bescheid = {}
+        else:   # said once the person can open the documents, with the way to them
+            self.bescheide[stapel.zeit] = stapel
+        self.ende(stapel, "wartet" if stapel.spaet else "fertig", text, stapel.abgelegt, melden=not stapel.bescheid, seiten=len(seiten), leer=leer)
+
+    # „Scan fertig“, with the way to each document
+
+    def bescheid_text(self, stapel, lagen=None):
+        """the closing message: what was filed, each with its link where the person can open it, what they do not see and
+        why, what the box could not decide, and how to answer. lagen: per document (its title now, its link or "",
+        da | wartet | fremd | weg); without it, the documents as they were filed. bote-notify cuts at 1000 characters:
+        the line how to answer must not be what goes"""
+        b, n = stapel.bescheid, len(stapel.abgelegt)
+        lagen = lagen or [(self.dokument(stapel, x)["titel"], "", "da") for x in stapel.abgelegt]
+        nr = lambda i: "Nr. %d" % i if n > 1 else "Das Dokument"
+        zeilen = ["Scan fertig: %s%s in Paperless (%s)." % (anzahl(n, "Dokument", "Dokumente"), " nur für dich" if stapel.fuer else "", b["seiten"])]
+        for i, (titel, link, _) in enumerate(lagen[:LISTE], 1):
+            zeilen.append(("%d. " % i if n > 1 else "- ") + kurz(titel) + ("\n" + link if link and n <= MIT_LINK else ""))
+        if n > LISTE:
+            zeilen.append("… und %d weitere" % (n - LISTE))
+        if n > MIT_LINK and any(l for _, l, _ in lagen) and self.stapel_feld:
+            zeilen.append("Alle öffnen: " + self.stapel_link(stapel))
+        for wie, satz in (("wartet", "%s in Paperless noch nicht zu sehen, das Einsortieren dauert noch. Frag mich in ein paar Minuten nach dem letzten Scan."),
+                          ("fremd", "%s einer anderen Person, in Paperless siehst du das nicht."),
+                          ("weg", "%s nicht mehr in Paperless: gelöscht oder doppelt gescannt.")):
+            welche = [i for i, (_, _, w) in enumerate(lagen, 1) if w == wie]
+            if welche:
+                verb = {"wartet": (" ist", " sind"), "fremd": (" gehört", " gehören"), "weg": (" ist", " sind")}[wie][len(welche) > 1]
+                zeilen.append(satz % ((nr(welche[0]) if len(welche) == 1 else "Nr. " + ", ".join(map(str, welche))) + verb))
+        if stapel.fuer:
+            zeilen.append("Andere in der Familie sehen das nicht; wer in Paperless Administrator ist, sieht alle Dokumente.")
+        zweifel_ = ["%s: %s" % (nr(stapel.abgelegt.index(x) + 1), g) for x, g in stapel.pruefen.items() if x in stapel.abgelegt]
+        if zweifel_:   # dokumente#12: which ones to look at, rather than the person finding out in Paperless
+            zeilen.append("Bitte ansehen, ob richtig getrennt:\n" + "\n".join(zweifel_[:2] + (["… und %d weitere" % (len(zweifel_) - 2)] if len(zweifel_) > 2 else [])))
+        zeilen += b["dazu"]
         if self.cfg.paperless_url and self.cfg.paperless_token:
-            text += "\n" + ("Gehört alles zusammen?" if len(docs) > 1 else "Anderer Titel?") + " Antworte: ein Dokument, Titel …"
-        stapel.nachholen = {}
-        self.ende(stapel, "wartet" if stapel.spaet else "fertig", text, stapel.abgelegt, seiten=len(seiten), leer=leer)
+            unklar = [i for i, x in enumerate(stapel.abgelegt, 1) if x in stapel.unklar]
+            if unklar and n > 1:
+                zeilen.append("Bei Nr. %d erkenne ich nicht, was es ist. Antworte: Dokument %d, Titel …" % (unklar[0], unklar[0]))
+            zeilen.append("Gehört alles zusammen? Antworte: ein Dokument, Titel …" if n > 1 else
+                          ("Ich erkenne nicht, was es ist." if unklar else "Anderer Titel?") + " Antworte: ein Dokument, Titel …")
+        return "\n".join(zeilen)
+
+    def stapel_link(self, stapel):
+        """Paperless' own list of the stack's documents, whatever date they carry"""
+        frage = json.dumps(["AND", [[self.stapel_feld, "exact", stapel.zeit]]], separators=(",", ":"))
+        return "%s/documents?custom_field_query=%s" % (self.cfg.paperless_public_url, urllib.parse.quote(frage, safe="")) if self.cfg.paperless_public_url else ""
+
+    def lagen(self, pl, stapel):
+        """each document as its person finds it now: (title, link or "", da | wartet | fremd | weg). The link only when
+        they can open it: the household's, theirs, or shown to them; a new one is Dokumente's until it is sorted"""
+        wem, ich = pl.benutzer(stapel.person), pl.benutzer(self.cfg.paperless_user)
+        eintrag, out = {e["name"]: e for e in stapel.privat + stapel.ablage}, []
+        for name in stapel.abgelegt:
+            d = pl.dokument(eintrag[name]["id"]) if eintrag.get(name, {}).get("id") else None
+            if d:
+                wie = "da" if sichtbar(d, wem) else "wartet" if d.get("owner") in (ich, None) else "fremd"
+            else:
+                wie = "weg" if eintrag.get(name, {}).get("id") else "wartet"
+            out.append(((d or {}).get("title") or self.dokument(stapel, name)["titel"], self.link(d["id"]) if wie == "da" else "", wie))
+        return out
+
+    def bescheid_weiter(self, stapel):
+        """„Scan fertig“ goes out once the person can open what was filed, or BESCHEID_SPAETESTENS after, saying what they
+        do not see yet: a link that opens nothing sent the owner looking for his documents"""
+        b, pl = stapel.bescheid, Paperless(self.cfg)
+        spaet = self.now() - b["seit"] >= BESCHEID_SPAETESTENS
+        lagen = [(self.dokument(stapel, x)["titel"], "", "wartet") for x in stapel.abgelegt]
+        try:
+            if not (offen(stapel) or offen(stapel, "ablage")):
+                lagen = self.lagen(pl, stapel)
+        except PaperlessWeg as e:
+            log("Scan fertig, Stapel %s: %s" % (stapel.zeit, e))
+        if any(w == "wartet" for _, _, w in lagen) and not spaet:
+            return
+        text = self.bescheid_text(stapel, lagen)
+        stapel.bescheid, stapel.meldung = {}, text
+        self.bescheide.pop(stapel.zeit, None)
+        self.speichern(stapel)
+        for l in self.letzte:
+            if l.get("stapel") == stapel.zeit:
+                l["meldung"] = text
+        self.schreiben()
+        melde(self.cfg, stapel.person, text)
 
     # a stack „nur für mich“
 
@@ -2048,6 +2178,8 @@ class Dienst:
             for zeit in sorted(self.markieren):
                 if zeit in self.markieren:
                     self.haushalt_weiter(self.markieren[zeit])
+            for zeit in sorted(self.bescheide):
+                self.bescheid_weiter(self.bescheide[zeit])
             for zeit in sorted(self.umlegen):
                 self.umlegen_weiter(self.umlegen[zeit])
 
@@ -2169,10 +2301,12 @@ class Dienst:
         if not self.cfg.paperless_url or not self.cfg.paperless_token:
             return nein("Das geht hier noch nicht: Scannen hat keinen Zugang zu Paperless. Es ist nichts geändert.")
         with self.lock:
+            pl = Paperless(self.cfg)
+            if akt == "liste":
+                return self.liste(pl, person)
             stapel, grund = self.letzter(person, str(a.get("zitat") or ""))
             if not stapel:
                 return nein(grund)
-            pl = Paperless(self.cfg)
             try:
                 if akt == "letzter":
                     return self.zeig_letzten(pl, stapel)
@@ -2198,10 +2332,9 @@ class Dienst:
         os.rename(ziel + ".tmp", ziel)
         return {"ok": True, "text": "Der Scanner startet."}
 
-    def letzter(self, person, zitat=""):
-        """(the person's newest stack that filed something, ""), or (None, why not). With a quoted „Scan fertig“ the
-        stack it was about; one that is gone is said, never another stack changed instead"""
-        eigene = []
+    def eigene(self, person):
+        """the stapel.json of every kept stack this person started, the newest first"""
+        out = []
         for pfad in sorted(glob.glob(os.path.join(self.cfg.data, "*", "stapel.json")), reverse=True):
             try:
                 with open(pfad) as f:
@@ -2209,7 +2342,31 @@ class Dienst:
             except (OSError, ValueError):
                 continue
             if raw.get("person") == person and ZEIT.match(raw.get("zeit") or ""):
-                eigene.append(raw)
+                out.append(raw)
+        return out
+
+    def holen(self, raw):
+        """the stack of a stapel.json, the one object the service works on: two would overwrite each other's file"""
+        for wo in (self.umlegen, self.bescheide, self.uebergabe, self.markieren):
+            if raw["zeit"] in wo:
+                return wo[raw["zeit"]]
+        return Stapel(**{k: v for k, v in raw.items() if k in Stapel.__dataclass_fields__})
+
+    def liste(self, pl, person):
+        """the person's last stacks as they find them in Paperless, for Homes' page; Paperless away: nothing"""
+        out = {}
+        try:
+            for raw in [r for r in self.eigene(person) if r.get("abgelegt") and not r.get("phase")][:5]:
+                out[raw["zeit"]] = [{"titel": t, "link": l, "wie": w} for t, l, w in self.lagen(pl, self.holen(raw))]
+        except PaperlessWeg as e:
+            log("Liste: %s" % e)
+            return nein("Paperless antwortet gerade nicht.")
+        return {"ok": True, "text": "", "stapel": out}
+
+    def letzter(self, person, zitat=""):
+        """(the person's newest stack that filed something, ""), or (None, why not). With a quoted „Scan fertig“ the
+        stack it was about; one that is gone is said, never another stack changed instead"""
+        eigene = self.eigene(person)
         fertig = [r for r in eigene if r.get("abgelegt") and not r.get("phase")]
         z = eine_zeile(zitat).rstrip("… ")
         if re.match(r"(Scan (fertig|gelesen)|Jetzt ein Dokument|Wieder \d+ Dokumente)\b", z):
@@ -2217,11 +2374,7 @@ class Dienst:
             if not fertig:
                 return None, "Zu dieser Nachricht habe ich den Scan nicht mehr (ich hebe ihn %d Tage auf). Es ist nichts geändert." % self.cfg.keep_days
         if fertig:
-            raw = fertig[0]
-            for wo in (self.umlegen, self.uebergabe, self.markieren):   # one object per stack: two would overwrite each other's stapel.json
-                if raw["zeit"] in wo:
-                    return wo[raw["zeit"]], ""
-            return Stapel(**{k: v for k, v in raw.items() if k in Stapel.__dataclass_fields__}), ""
+            return self.holen(fertig[0]), ""
         if any(r.get("phase") or r.get("nachholen") for r in eigene):
             return None, "Dein Scan ist noch nicht fertig. Schreib mir das noch einmal, sobald „Scan fertig“ kommt."
         return None, "Von dir habe ich keinen Scan aus den letzten %d Tagen. Es ist nichts geändert." % self.cfg.keep_days
@@ -2241,16 +2394,16 @@ class Dienst:
         return "%s/documents/%d/details" % (self.cfg.paperless_public_url, doc) if self.cfg.paperless_public_url else ""
 
     def zeig_letzten(self, pl, stapel):
-        """when, how many pages, which documents, as Paperless names them now; it changes nothing"""
+        """when, how many pages, which documents, as Paperless names them now, each with its link where the person can
+        open it; it changes nothing"""
         plan = self.plan(stapel)
         seiten = sum(len(d["seiten"]) for d in plan["dokumente"]) if plan else 0
-        jetzt_ = {e["name"]: d for e, d in self.jetzige(pl, stapel)}
-        docs = []
-        for i, n in enumerate(stapel.abgelegt, 1):
-            d = jetzt_.get(n)
-            docs.append({"nummer": i, "titel": (d or {}).get("title") or self.dokument(stapel, n)["titel"], "link": self.link(d["id"]) if d else ""})
+        nicht = {"wartet": " (in Paperless noch nicht zu sehen, das Einsortieren dauert noch)", "fremd": " (gehört einer anderen Person)",
+                 "weg": " (nicht mehr in Paperless)", "da": ""}
+        docs = [{"nummer": i, "titel": t, "link": l, "wie": w} for i, (t, l, w) in enumerate(self.lagen(pl, stapel), 1)]
         text = "Letzter Scan: %s%s, %s:\n%s" % (wann(stapel.zeit, self.now()), ", " + anzahl(seiten, "Seite", "Seiten") if seiten else "",
-                                                 anzahl(len(docs), "Dokument", "Dokumente"), "\n".join("%d. %s" % (d["nummer"], d["titel"]) for d in docs))
+                                                 anzahl(len(docs), "Dokument", "Dokumente"),
+                                                 "\n".join("%d. %s%s%s" % (d["nummer"], d["titel"], " " + d["link"] if d["link"] else "", nicht[d["wie"]]) for d in docs))
         if stapel.zeit in self.umlegen:
             text += "\nDaran wird gerade etwas geändert; eine Nachricht kommt, sobald es fertig ist."
         return {"ok": True, "text": text, "stapel": stapel.zeit, "seiten": seiten, "dokumente": docs}
@@ -2271,12 +2424,12 @@ class Dienst:
         if not d:
             return nein("Das Dokument gibt es in Paperless nicht mehr. Es ist nichts geändert.")
         pl.anfrage("PATCH", "/api/documents/%d/" % d["id"], {"title": titel})
-        e["titel"] = titel
+        e["titel"], stapel.unklar = titel, [n for n in stapel.unklar if n != e["name"]]
         self.protokoll(stapel, "umbenannt: %s (%d)" % (e["name"], d["id"]))
         self.speichern(stapel)
         self.ids_zeigen(stapel)
         self.zeige()
-        return {"ok": True, "text": ("Heißt jetzt „%s“.\n%s" % (titel, self.link(d["id"]))).strip()}
+        return {"ok": True, "text": ("Heißt jetzt „%s“.\n%s" % (titel, self.link(d["id"]) if sichtbar(d, pl.benutzer(stapel.person)) else "")).strip()}
 
     def plan(self, stapel):
         """plan.json, the split as it was made: a change afterwards leaves it"""
@@ -2299,7 +2452,8 @@ class Dienst:
         else:
             vergeben = set()
             neu = [{"name": frei("", d["name"], vergeben), "seiten": d["seiten"]} for d in plan["dokumente"]]
-        stapel.umlegen = {"wie": wie, "seit": self.now(), "neu": neu}
+        stapel.umlegen, stapel.bescheid = {"wie": wie, "seit": self.now(), "neu": neu}, {}
+        self.bescheide.pop(stapel.zeit, None)
         self.umlegen[stapel.zeit] = stapel
         self.speichern(stapel)
         self.protokoll(stapel, "umlegen: %s, %d → %d Dokumente" % (wie, len(stapel.abgelegt), len(neu)))
@@ -2423,12 +2577,16 @@ class Dienst:
                 pl.anfrage("PATCH", "/api/documents/%d/" % d["id"], {"tags": sorted(set(d.get("tags") or []) | {pl.tag("Doppelt")})})
         neu = [{k: v for k, v in e.items() if k not in ("gegeben", "seiten")} | {"fertig": True, "wie": "abgelegt"} for e in u["neu"]]
         stapel.privat, stapel.ablage = (neu, []) if stapel.fuer else ([], neu)
-        stapel.abgelegt, stapel.pruefen, stapel.umgelegt = [e["name"] for e in neu], {}, "eins" if u["wie"] == "eins" else ""
+        stapel.abgelegt, stapel.pruefen, stapel.unklar, stapel.umgelegt = [e["name"] for e in neu], {}, [], "eins" if u["wie"] == "eins" else ""
+        lagen = self.lagen(pl, stapel)
         if u["wie"] == "eins":
             text = "Jetzt ein Dokument mit %s: „%s“" % (anzahl(len(u["neu"][0]["seiten"]), "Seite", "Seiten"), neu[0]["titel"])
-            text += "\n" + self.link(neu[0]["id"]) if self.link(neu[0]["id"]) else ""
+            text += "\n" + lagen[0][1] if lagen[0][1] else ""
         else:
-            text = "Wieder %d Dokumente in Paperless:\n%s" % (len(neu), "\n".join("- " + kurz(e["name"][:-4]) for e in neu[:LISTE]))
+            text = "Wieder %d Dokumente in Paperless:\n%s" % (len(neu), "\n".join("%d. %s%s" % (i, kurz(t), "\n" + l if l and len(neu) <= MIT_LINK else "")
+                                                                                  for i, (t, l, _) in enumerate(lagen[:LISTE], 1)))
+        if any(w == "wartet" for _, _, w in lagen):
+            text += "\nIn Paperless siehst du es, sobald es einsortiert ist; das dauert noch ein paar Minuten."
         if rest:
             text += "\n%s noch da: in Paperless den Tag „Doppelt“ öffnen und löschen." % ("Ein altes ist" if len(rest) == 1 else "%d alte sind" % len(rest))
         else:
@@ -2485,7 +2643,7 @@ class Dienst:
         for pfad in glob.glob(os.path.join(self.cfg.data, "*")):
             zeit = os.path.basename(pfad)
             if (not ZEIT.match(zeit) or (self.offen and self.offen.zeit == zeit) or self.status.get("stapel") == zeit
-                    or zeit in self.nachholen or zeit in self.uebergabe or zeit in self.markieren or zeit in self.umlegen
+                    or zeit in self.nachholen or zeit in self.uebergabe or zeit in self.markieren or zeit in self.umlegen or zeit in self.bescheide
                     or any(st.zeit == zeit for st in self.reihe) or (self.in_arbeit and self.in_arbeit.zeit == zeit)):
                 continue
             try:

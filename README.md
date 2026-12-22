@@ -167,7 +167,8 @@ Homes posts to the listener, `POST /stapel` with the Haushalt bearer
 
 | `aktion` | |
 |---|---|
-| `letzter` | the person's last stack that filed something: when, pages, documents (Paperless' titles and links) |
+| `letzter` | the person's last stack that filed something: when, pages, documents (Paperless' titles, a link where they can open it) |
+| `liste` | their last five stacks for Homes' page: `stapel: {<id>: [{"titel", "link", "wie"}]}`, `wie` as below |
 | `zusammen` | the stack one document, from the kept pages in reading order without the blank ones; with one already, its new title |
 | `trennen` | the split again, as `plan.json` holds it, after a `zusammen` |
 | `titel` | another title, `nummer` for one of several |
@@ -187,6 +188,23 @@ workflow on the tag `In den Papierkorb`, and without it stay, tagged
 the stack is kept (`SCAN_KEEP_DAYS`). Paperless' own merge
 (`bulk_edit merge`) is not used: it takes only documents its user owns, and
 only what is still there of them, and deletes them on its own.
+
+**„Scan fertig“ says what the person can open.** The message waits until every
+document is open to them (`wie`: `da`; the household's, theirs, or shown to
+them), another person's (`fremd`) or gone (`weg`), at most ten minutes; then
+it says which are not to be seen yet (`wartet`: still Dokumente's, not
+sorted). Up to three documents carry a link each, more one link to
+Paperless' list of the stack (the field `Stapel`), whatever date is on them.
+Homes' status says `fertig` at once, as before.
+
+**Titles a person would search for.** The model is asked for what a paper is
+about in everyday words and what it is („Kfz-Versicherung Antrag“), never a
+form's heading. In code: „Unbekannt“ is no sender (and so no other sender
+that would split a stack), „Verschiedene Daten“ and its like no title; an
+insurer's paper whose pages name the kind of insurance twice gets it into its
+title. What is left without a title is asked in the message („Antworte:
+Dokument 2, Titel …“), never made up. A page „Anlage …“ or „Beigelegte …“
+without a letterhead belongs to the document before it.
 
 **A form whose pages count on is one document**: „Seite 3 von 6“ right behind
 „Seite 2 von 6“ of the same sender continues it, whatever dates and headings
