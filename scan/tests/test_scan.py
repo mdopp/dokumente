@@ -727,7 +727,7 @@ class Dienst(unittest.TestCase):
         # the model saw the content pages, front first, the blanks never, numbered as sent (#808)
         self.assertEqual(__import__("re").findall(r"--- Seite (\d+) ---\n(\w+)", gefragt[0]), [("1", "Bezirksschornsteinfeger"), ("2", "Fortsetzung"), ("3", "Abfallwirtschaft")])
         self.assertNotIn("umgedreht", self.meldungen[1][1], "a stack laid as it should is not turned")
-        self.assertEqual(s["letzte"][0]["dokumente"][0]["titel"], "2023-05-01 Mosel - Rechnung Schornsteinfeger")
+        self.assertEqual(len(s["letzte"][0]["dokumente"]), 2)
         with open(os.path.join(self.cfg.data, s["stapel"], "plan.json")) as f:
             self.assertEqual([d["seiten"] for d in json.load(f)["dokumente"]], [[1, 3], [5]])
 
@@ -1533,8 +1533,7 @@ class NurFuerMich(unittest.TestCase):
         dienst.now = lambda: echt() + 2 * 3600
         dienst.tick()
         doks = self.status()["letzte"][0]["dokumente"]
-        self.assertEqual({d["datei"]: (d.get("id"), d.get("paperless")) for d in doks},
-                         {os.path.basename(datei): (50, None), next(d["datei"] for d in doks if d["datei"] != os.path.basename(datei)): (None, "nicht angenommen")})
+        self.assertEqual(sorted((d.get("id") or 0, d.get("paperless") or "") for d in doks), [(0, "nicht angenommen"), (50, "")])
 
     def test_without_the_field_the_documents_still_get_their_id(self):
         del self.pl.felder["Stapel"]
@@ -2099,7 +2098,7 @@ class Umlegen(unittest.TestCase):
         self.assertEqual(an, "papa")
         self.assertTrue(text.startswith("Jetzt ein Dokument mit 2 Seiten: „Antrag Kfz Versicherung“"), text)
         self.assertIn("Papierkorb", text)
-        self.assertEqual([x["titel"] for x in self.status()["letzte"][0]["dokumente"]], ["Antrag Kfz Versicherung"])
+        self.assertEqual(self.status()["letzte"][0]["dokumente"], [{"id": d["id"]}])
         self.assertFalse(self.wunsch(dienst, "zusammen")["ok"], "it is one already: nothing filed twice")
 
     def test_the_pages_are_in_reading_order_without_the_blank_ones(self):
@@ -2334,6 +2333,50 @@ class Umlegen(unittest.TestCase):
         self.assertIn("Bei Nr. 2 erkenne ich nicht, was es ist. Antworte: Dokument 2, Titel …", text)
         self.assertTrue(self.wunsch(d, "titel", titel="Müllabfuhr", nummer="2")["ok"])
         self.assertIn("2. Müllabfuhr", self.wunsch(d, "letzter")["text"])
+
+    def test_neither_log_nor_status_names_a_letter_and_the_person_s_message_does(self):
+        """every agent of the box reads both; the marker words stand in titles, senders, texts, a file's name and errors"""
+        log, alt = [], scan.log
+        scan.log = lambda *a: log.append(" ".join(map(str, a)))
+        self.addCleanup(setattr, scan, "log", alt)
+        self.addCleanup(setattr, scan, "melde", scan.melde)
+        scan.melde = lambda cfg, an, text: (self.meldungen.append((an, text)), self.alt[2](cfg, an, text))[0]
+        text = "Markerfirma GmbH\nHerrn Max Beispiel\n12345 Musterstadt\nDatum: 02.03.2024\nMarkertext %d"
+        self.runs(([leer(61), vorne(62, text % 1), leer(63), vorne(64, text % 2)], "scanimage: sane_start: Document feeder out of documents"),
+                  ([leer(65), vorne(66, text % 3)], "scanimage: sane_start: Document feeder out of documents"))
+        d = scan.Dienst(self.cfg)
+        antworten = [json.dumps({"seiten": [{"seite": 1, "neu": True}, {"seite": 2, "neu": True}], "dokumente": [
+            {"erste_seite": n, "absender": "Markerfirma", "titel": "Markertitel %d" % n} for n in (1, 2)]})]
+        d.verarbeiten = lambda stapel, frage=None, v=d.verarbeiten: v(stapel, lambda m: antworten[0])
+        self.auftrag(d, "start", person="papa")
+        self.pl.weg = True
+        d.tick()
+        self.pl.weg = False
+        self.pl.einlesen(self.cfg.consume)
+        d.tick()
+        d.tick()
+        self.wunsch(d, "titel", titel="Markertitel neu", nummer="1")
+        self.wunsch(d, "zusammen", titel="Markertitel alle")
+        self.durch(d)
+        # a crash whose text quotes the letter, and an inbox file nobody can read
+        scan.time.sleep(1.1)
+        d.verarbeiten = lambda stapel, v=scan.Dienst.verarbeiten: v(d, stapel, lambda m: antworten[0])
+        bauen, scan.pdf_aus_bildern = scan.pdf_aus_bildern, lambda *a: (_ for _ in ()).throw(KeyError("Markertext im Fehler"))
+        self.auftrag(d, "start", person="papa")
+        scan.pdf_aus_bildern = bauen
+        schreib(os.path.join(self.cfg.eingang, "Markerbrief.docx"), b"x")
+        for _ in range(3):
+            d.tick()
+            scan.time.sleep(0.15)
+        with open(os.path.join(self.cfg.data, "laib-status.json")) as f:
+            status = f.read()
+        self.assertEqual(len(json.loads(status)["letzte"]), 3, status)
+        self.assertIn("KeyError", "\n".join(log))
+        self.assertNotIn("Marker", "\n".join(log))
+        self.assertNotIn("Marker", status)
+        alles = "\n".join(t for _, t in self.meldungen)
+        for wort in ("Markertitel 1", "Markertitel alle", "Markerbrief.docx"):
+            self.assertIn(wort, alles, "the person is told")
 
     def test_a_long_message_keeps_the_line_how_to_put_it_right(self):
         viele = [{"seite": n, "neu": True} for n in range(1, 13)]

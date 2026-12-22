@@ -1,7 +1,7 @@
 """dienst.py: Paperless' hook starts the contract helper once a stack has
 arrived, the hourly run catches what a hook missed, the helper's messages
 become files for laib-notify, and the status says what the last run did."""
-import json, os, re, sys, tempfile, threading, time, unittest, urllib.error, urllib.request
+import contextlib, io, json, os, re, sys, tempfile, threading, time, unittest, urllib.error, urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -169,6 +169,23 @@ class Hook(Basis):
         self.assertEqual(a.faellig(time.monotonic() + 9999, 0), "neue Dokumente", "the hook was not forgotten")
 
 
+class Protokoll(Basis):
+    def test_a_helper_s_lines_reach_the_log_and_the_status_without_a_letter_s_words(self):
+        Path(self.zaehler).parent.joinpath("fake.py").write_text(
+            "print('vertraege: #641: 3 Felder gefüllt')\nprint('Markertext ohne Absender')\n"
+            "print('meldung {\"text\": \"Markertitel\"}')\nraise ValueError('Markertext\\nMarkerfirma GmbH')\n")
+        d = scan.Dienst(scan.Config(data=self.tmp))
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
+            dienst.Auswertung(self.env, d).lauf("stündlich")
+        d.zeige()
+        status = Path(self.tmp, "laib-status.json").read_text()
+        for wo in (out.getvalue(), status):
+            self.assertNotIn("Marker", wo)
+            self.assertIn("ValueError", wo, "what went wrong is still said")
+        self.assertIn("vertraege: #641: 3 Felder gefüllt", out.getvalue())
+        self.assertIn("line 4, in", out.getvalue(), "and where")
+
+
 class Lauf(Basis):
     def test_hourly_without_a_hook(self):
         a = dienst.Auswertung({**self.env, "AUSWERTUNG_STUENDLICH_S": "0.3"})
@@ -261,7 +278,8 @@ class Absender(Basis):
         st = json.loads(Path(self.tmp, "laib-status.json").read_text())
         [f] = [f for f in st["findings"] if "Haushalt" in f["detail"]]
         self.assertEqual(f["severity"], "gelb")
-        self.assertIn("„Erika Mustermann“, „Familie Mustermann“", f["detail"])
+        self.assertIn("2 Absender", f["detail"])
+        self.assertNotIn("Mustermann", json.dumps(st, ensure_ascii=False), "every agent of the box reads the status")
         self.assertIn("Korrespondenten", f["fix"])
         self.assertTrue(os.path.exists(rec))
 

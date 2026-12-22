@@ -187,6 +187,9 @@ def lauf_in(f, d, argv):
             rc = doppelt.main(argv, quelle=f)
     finally:
         del os.environ["ORDNEN_DIR"]
+    # every run of these tests: the log, which every agent of the box reads, names no document
+    for x in list(f.docs.values()) + list(f.trash):
+        assert len(x.get("title") or "") < 10 or x["title"] not in out.getvalue(), "the log names „%s“" % x["title"]
     return rc, out.getvalue(), d
 
 
@@ -294,14 +297,11 @@ class Faelle(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(f.writes, [])
         self.assertTrue(out.startswith("doppelt: Start") and "(Probelauf)" in out.splitlines()[0])
-        for zeile in ("#438 „Dokument“ (2 Seiten) steckt ganz in #405 „2017-06-17 Allianz Lebensversicherungs-AG - Beitragsanpassung“ (6 Seiten): "
-                      "bekäme den Tag „Doppelt“ (gehört mdopp), übernommen: Tags, Felder",
-                      "#439 „2017-06-17 Allianz Lebensversicherungs-Aktiengesellschaft - Beitragsanpassung“ (6 Seiten) steckt ganz in #405",
-                      "#440 „Dokument“ (3 Seiten) steckt ganz in #405",
-                      "#436 „Dokument 436“ (2 Seiten) steckt ganz in #407 „Dokument 407“ (6 Seiten): würde in den Papierkorb gelegt, übernommen: Absender, Tags",
-                      "#434 „Dokument 434“ (4 Seiten) steckt ganz in #409", "#435 „Dokument 435“ (6 Seiten) steckt ganz in #409",
-                      "#411 „Dokument 411“ (1 Seite) steckt ganz in #433",
-                      "#527 „2022-02-01 Beispiel Handwerk GmbH - Rechnung 4711“ (2 Seiten) steckt ganz in #526"):
+        for zeile in ("#438 (2 Seiten) steckt ganz in #405 (6 Seiten): bekäme den Tag „Doppelt“ (gehört mdopp), übernommen: Tags, Felder",
+                      "#439 (6 Seiten) steckt ganz in #405", "#440 (3 Seiten) steckt ganz in #405",
+                      "#436 (2 Seiten) steckt ganz in #407 (6 Seiten): würde in den Papierkorb gelegt, übernommen: Absender, Tags",
+                      "#434 (4 Seiten) steckt ganz in #409", "#435 (6 Seiten) steckt ganz in #409",
+                      "#411 (1 Seite) steckt ganz in #433", "#527 (2 Seiten) steckt ganz in #526"):
             self.assertIn(zeile, out)
         self.assertEqual(out.count(" steckt ganz in "), 8)
         self.assertNotIn("#450", out, "the next year's letter is no duplicate")

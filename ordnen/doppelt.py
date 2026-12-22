@@ -523,7 +523,7 @@ class Doppelt:
             was = "%s den Tag „%s“ (gehört %s)" % ("bekäme" if self.dry else "bekommt", DOPPELT, wessen)
         else:
             was = "würde in den Papierkorb gelegt" if self.dry else "in den Papierkorb gelegt"
-        self.log("doppelt: %s steckt ganz in %s: %s%s" % (beschreibung(weg, n_w), beschreibung(behalten, n_b), was,
+        self.log("doppelt: #%d (%s) steckt ganz in #%d (%s): %s%s" % (weg["id"], seiten_wort(n_w), behalten["id"], seiten_wort(n_b), was,
                  ", übernommen: " + ", ".join(namen) if namen else ""))
         if self.dry:
             return True
@@ -584,7 +584,7 @@ class Doppelt:
         self.plan.append(eintrag)
         self.weg |= {a["id"], b["id"]}
         self.log("doppelt: %s und %s ergänzen sich: %s ein Dokument mit %d Seiten (A=#%d, B=#%d: %s)%s" % (
-            beschreibung(a, len(pa)), beschreibung(b, len(pb)), "würden" if self.dry else "werden", len(v["folge"]), a["id"], b["id"], reihe,
+            "#%d (%s)" % (a["id"], seiten_wort(len(pa))), "#%d (%s)" % (b["id"], seiten_wort(len(pb))), "würden" if self.dry else "werden", len(v["folge"]), a["id"], b["id"], reihe,
             ", beide bekommen den Tag „%s“ (gehören %s)" % (DOPPELT, wessen) if wessen else ""))
         if self.dry:
             return True
@@ -739,7 +739,7 @@ def main(argv=None, quelle=None):
         d.neue(args.max or PRO_LAUF)
         return 0
     except (OSError, ValueError, subprocess.SubprocessError) as e:   # Paperless away: said, the next run tries again
-        print("doppelt: abgebrochen: %s" % e, flush=True)
+        print("doppelt: abgebrochen: %s" % ordnen.fehlerart(e), flush=True)
         if getattr(e, "code", None) in (401, 403):   # Paperless away is ordnen's to say, once
             ordnen.zugang_haengt(e)
         return 0

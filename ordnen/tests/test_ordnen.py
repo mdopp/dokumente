@@ -628,6 +628,22 @@ class Haengt(unittest.TestCase):
         f = self.eingerichtet([{"id": 1, "title": "Stadtwerke", "content": INVOICE, "added": "2099-01-01T00:00:00+01:00"}])
         self.assertEqual(self.neue(f), [])
 
+    def test_the_log_of_an_intake_names_ids_and_fields_never_a_letter(self):
+        text = INVOICE + "\nMarkertext"
+        f = self.eingerichtet([{"id": 7, "title": "Markertitel vom Amt", "content": text, "added": "2099-01-01T00:00:00+01:00"}])
+        zeilen = []
+
+        def antwort(m):
+            return {**answer_invoice(), "absender": {"wert": "Markerfirma GmbH", "zitat": "Markertext"}}
+        for ask in (antwort, lambda m: (_ for _ in ()).throw(ValueError("Markertext im Fehler"))):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                ordnen.neue(f, self.dir, args(max=5), log=zeilen.append, ask=ask)
+            zeilen += out.getvalue().splitlines()
+            f.docs.append({**f.docs[0], "id": 8, "tags": [], "content": text + "2"}) if isinstance(f.docs, list) else None
+        alles = "\n".join(zeilen)
+        self.assertIn("ordnen: #7: ", alles)
+        self.assertNotRegex(alles, "Marker")
+
     def test_the_model_away_and_a_pile_up_hang(self):
         f = self.eingerichtet([{"id": i, "title": "x%d" % i, "content": INVOICE + str(i), "added": "2026-11-01T08:00:00+01:00"} for i in range(1, 4)])
 
