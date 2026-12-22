@@ -1836,6 +1836,215 @@ class NurFuerMich(unittest.TestCase):
         self.assertEqual({d["owner"] for d in self.pl.docs}, {3})
 
 
+A4 = (1654, 2339)   # 200 dpi: as fast as it goes and still the box's way (every second pixel at ZOLL)
+
+
+def papierseite(male=None, hell=255):
+    from PIL import Image, ImageDraw
+    im = Image.new("L", A4, 255)
+    if male:
+        male(ImageDraw.Draw(im))
+    return im
+
+
+def schrift(groesse):
+    from PIL import ImageFont
+    return ImageFont.load_default(groesse)
+
+
+def brief_malen(saat, zeilen=30, grau=20):
+    import random
+
+    def male(d):
+        r = random.Random(saat)
+        d.rectangle((160, 100, 600, 150), fill=60)
+        for i in range(zeilen):
+            d.text((160, 200 + i * 55), " ".join("".join(r.choice("abcdefghiklmnoprstuvwz") for _ in range(r.randint(3, 9))) for _ in range(12))[:80],
+                   fill=grau, font=schrift(28))
+    return male
+
+
+def gescannt(eigenes, andere=None, stark=0.0, papier=0.97, dreh=0.0, schub=(0, 0), kopf=False, rausch=3, saat=1):
+    """one side as a sensor sees it: its own print, the other side's mirrored, blurred and pale, on paper this bright,
+    a little darker to one edge, with noise"""
+    import numpy as np
+    from PIL import Image, ImageFilter
+    tinte = 1 - np.asarray(eigenes, dtype=np.float32) / 255
+    if andere is not None:
+        a = andere.transpose(Image.Transpose.FLIP_TOP_BOTTOM if kopf else Image.Transpose.FLIP_LEFT_RIGHT)
+        a = a.filter(ImageFilter.GaussianBlur(3)).rotate(dreh, fillcolor=255)
+        tinte = np.maximum(tinte, stark * np.roll(1 - np.asarray(a, dtype=np.float32) / 255, schub, axis=(0, 1)))
+    licht = np.linspace(1, 0.96, A4[0], dtype=np.float32)[None, :]
+    x = 255 * papier * licht * (1 - tinte) + np.random.default_rng(saat).normal(0, rausch, tinte.shape)
+    return scan.Bild(A4[0], A4[1], 1, np.clip(x, 0, 255).astype(np.uint8).tobytes())
+
+
+def unterschrift(grau=90):
+    import math
+    return lambda d: d.line([(900 + i * 5, 1700 + int(40 * math.sin(i / 5)) + int(16 * math.sin(i / 2.3))) for i in range(80)], fill=grau, width=3)
+
+
+class Rueckseiten(unittest.TestCase):
+    """a back that only shows the front through is no page, and one with any mark of its own is (invented sheets)"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.vorne = papierseite(brief_malen(1))
+        cls.vorn = gescannt(cls.vorne)
+
+    def befund(self, hinten, vorn=None):
+        return scan.vergleichen(hinten, vorn or self.vorn, 200)
+
+    def test_only_show_through_is_blank_however_dark_shifted_or_turned(self):
+        leer_ = papierseite()
+        for kw in (dict(stark=0.08), dict(stark=0.2, papier=0.82), dict(stark=0.45, papier=0.82), dict(stark=0.3, papier=0.74, rausch=6),
+                   dict(stark=0.3, papier=0.82, schub=(40, -30), dreh=0.7), dict(stark=0.3, papier=0.82, kopf=True)):
+            e, _, lesbar = self.befund(gescannt(leer_, self.vorne, **kw))
+            self.assertTrue(e.leer, (kw, e))
+            self.assertGreaterEqual(e.korr, scan.DURCH, (kw, e))
+        self.assertGreater(scan.helligkeit(lesbar), 0.999, "nothing left for the OCR to read")
+
+    def test_any_mark_of_its_own_keeps_the_side(self):
+        marken = {"Unterschrift": unterschrift(), "Bleistift": unterschrift(190),
+                  "Stempel": lambda d: (d.ellipse((1000, 1300, 1280, 1580), outline=120, width=6), d.text((1040, 1420), "BEZAHLT", fill=120, font=schrift(40))),
+                  "Seitenzahl": lambda d: d.text((820, 2210), "2", fill=30, font=schrift(28)),
+                  "angekreuzt": lambda d: d.text((270, 812), "x", fill=40, font=schrift(34)),
+                  "kurzer Text": lambda d: d.text((270, 2000), "Bitte wenden", fill=30, font=schrift(28)),
+                  "blasser Druck": brief_malen(7, grau=175)}
+        for name, male in marken.items():
+            for stark in (0.15, 0.4):
+                e, weiss, lesbar = self.befund(gescannt(papierseite(male), self.vorne, stark=stark, papier=0.82))
+                self.assertTrue(e.sicher and not e.leer, (name, stark, e))
+                self.assertEqual(e.fraglich, name in ("Seitenzahl", "angekreuzt"), (name, stark, e))
+                self.assertLess(scan.helligkeit(lesbar), 1.0, name)
+
+    def test_both_sides_printed_are_both_pages_and_the_front_is_not_the_back_s_shadow(self):
+        zwei = papierseite(brief_malen(2))
+        self.assertTrue(self.befund(gescannt(zwei, self.vorne, stark=0.25, papier=0.82))[0].sicher)
+        e, _, _ = self.befund(self.vorn, gescannt(papierseite(), self.vorne, stark=0.3, papier=0.82))
+        self.assertTrue(e.sicher, e)
+
+    def test_coloured_paper_is_blank_a_photo_is_not(self):
+        self.assertTrue(self.befund(gescannt(papierseite(), papier=0.6))[0].leer)
+        foto = papierseite(lambda d: [d.rectangle((0, y, A4[0], y + 40), fill=40 + (y * 7) % 120) for y in range(0, A4[1], 40)])
+        self.assertTrue(self.befund(gescannt(foto))[0].sicher)
+        halb = papierseite(lambda d: d.rectangle((300, 300, 1300, 1100), fill=70))
+        self.assertTrue(self.befund(gescannt(halb, self.vorne, stark=0.2, papier=0.82))[0].sicher, "a dark picture is no paper")
+
+    def test_a_streak_and_a_speck_on_a_bright_back_are_no_marks_for_certain(self):
+        strich = papierseite(lambda d: d.line((700, 0, 700, A4[1]), fill=120, width=2))
+        self.assertTrue(self.befund(gescannt(strich, self.vorne, stark=0.2))[0].leer)
+        fleck = papierseite(lambda d: d.ellipse((600, 900, 608, 908), fill=60))
+        self.assertFalse(self.befund(gescannt(fleck))[0].sicher, "the older rules decide, as before")
+
+    def test_the_paper_turns_white_and_pale_print_keeps_its_strength(self):
+        import numpy as np
+        e, weiss, _ = self.befund(gescannt(papierseite(brief_malen(7, grau=175)), self.vorne, stark=0.1, papier=0.82, rausch=0))
+        a = np.frombuffer(weiss.data, dtype=np.uint8).reshape(A4[1], A4[0])
+        self.assertGreater(np.median(a), 248)
+        block = a[200:1800, 160:1300]
+        self.assertLess(abs(np.percentile(block, 1) / 255 - 175 / 255), 0.05, "as much darker than its paper as it was printed")
+
+
+class Rueckseite(unittest.TestCase):
+    """the same through the service: a duplex stack, its redo, and the dry run on a kept one"""
+    setUp, tearDown, auftrag, status, runs, hole, consume = (NurFuerMich.setUp, NurFuerMich.tearDown, Dienst.auftrag, Dienst.status, Dienst.runs,
+                                                             Dienst.hole, NurFuerMich.consume)
+
+    def stapel(self):
+        """two sheets, back first: a show-through and a letter; a show-through with a signature and a letter"""
+        self.cfg.dpi = 200
+        eins, zwei = papierseite(brief_malen(1)), papierseite(brief_malen(2))
+        self.runs(([gescannt(papierseite(), eins, stark=0.3, papier=0.82), gescannt(eins),
+                    gescannt(papierseite(lambda d: d.text((820, 2210), "2", fill=30, font=schrift(28))), zwei, stark=0.3, papier=0.82), gescannt(zwei)],
+                   "scanimage: sane_start: Document feeder out of documents"))
+        # an OCR that reads dozens of words in every side, a show-through too
+        scan.ocr, scan.osd = lambda pfad: "Wort " * 60, lambda pfad: (0, 0.0)
+        # img2pdf writes the time into each PDF: the same pages again are another file
+        nr = iter(range(1000))
+        scan.pdf_aus_bildern = lambda cfg, bilder, ziel: schreib(ziel, ("%%PDF %d %s" % (next(nr), ",".join(bilder))).encode())
+        d = scan.Dienst(self.cfg)
+        d.verarbeiten = lambda stapel, frage=None, v=d.verarbeiten: v(stapel, self.antwort)
+        self.gefragt = []
+        return d
+
+    def antwort(self, m):
+        self.gefragt.append(gesendet(m))
+        return json.dumps({"seiten": [{"seite": i, "neu": True, "leer": i == 3} for i in range(1, len(self.gefragt[-1]) + 1)],
+                           "dokumente": [{"erste_seite": i, "titel": "Brief %d" % i} for i in range(1, 4)]})
+
+    def plan(self):
+        with open(os.path.join(self.cfg.data, self.status()["letzte"][0]["stapel"], "plan.json")) as f:
+            return json.load(f)
+
+    def test_the_model_never_sees_a_show_through_and_cannot_drop_a_page_with_a_mark(self):
+        d = self.stapel()
+        self.auftrag(d, "start", person="papa")
+        self.assertEqual([len(g) for g in self.gefragt], [3], "the first sheet's back is no page")
+        plan = self.plan()
+        self.assertEqual([(s["nr"], s["leer"]) for s in plan["seiten"]], [(1, False), (2, True), (3, False), (4, False)])
+        self.assertEqual(plan["seiten"][1]["warum"], "nur die durchscheinende Vorderseite")
+        self.assertEqual(sorted(n for x in plan["dokumente"] for n in x["seiten"]), [1, 3, 4], "the model called the last one blank: it has a mark")
+        self.pl.einlesen(self.cfg.consume)
+        d.tick()
+        d.tick()
+        self.assertIn("Seite 4 zeigt fast nur, was von der Vorderseite durchscheint; weil noch etwas darauf steht, ist sie dabei.", self.meldungen[-1][1])
+
+    def test_a_redo_uses_the_rule_and_replaces_the_documents_of_the_split_before(self):
+        d = self.stapel()
+        echt, scan.vergleichen = scan.vergleichen, lambda *a: None   # as it was before
+        self.addCleanup(setattr, scan, "vergleichen", echt)
+        self.auftrag(d, "start", person="papa")
+        self.assertEqual([len(g) for g in self.gefragt], [4])
+        self.pl.einlesen(self.cfg.consume)
+        for _ in range(3):
+            d.tick()
+        alt = {x["id"] for x in self.pl.docs}
+        scan.vergleichen = echt
+        self.auftrag(d, "redo", stapel=self.status()["letzte"][0]["stapel"])
+        d.tick()
+        self.assertEqual({x["id"] for x in self.pl.docs}, alt, "nothing goes before the new ones are there")
+        d = scan.Dienst(self.cfg)   # a restart in between
+        self.assertTrue(d.ersetzen)
+        self.pl.einlesen(self.cfg.consume)
+        for _ in range(3):
+            d.tick()
+        self.assertEqual({x["id"] for x in self.pl.papierkorb}, alt)
+        self.assertEqual((len(self.pl.docs), d.ersetzen), (3, {}))
+        self.assertIn("Die Dokumente vom Trennen davor liegen im Papierkorb", self.meldungen[-1][1])
+
+    def test_a_redo_paperless_does_not_take_leaves_the_documents_there_were(self):
+        d = self.stapel()
+        self.auftrag(d, "start", person="papa")
+        self.pl.einlesen(self.cfg.consume)
+        for _ in range(3):
+            d.tick()
+        vorher = len(self.pl.docs)
+        self.auftrag(d, "redo", stapel=self.status()["letzte"][0]["stapel"])
+        for p in glob.glob(os.path.join(self.cfg.consume, "*", "*.pdf")):
+            os.unlink(p)
+        echt = d.now
+        d.now = lambda: echt() + 2 * 3600
+        d.tick()
+        d.tick()
+        self.assertEqual((len(self.pl.docs), self.pl.papierkorb, d.ersetzen), (vorher, [], {}))
+
+    def test_the_dry_run_prints_numbers_only_and_changes_nothing(self):
+        d = self.stapel()
+        self.auftrag(d, "start", person="papa")
+        zeit = self.status()["letzte"][0]["stapel"]
+        stand = lambda: sorted((p, os.path.getmtime(p), os.path.getsize(p)) for w, _, fs in os.walk(self.cfg.data) for p in (os.path.join(w, f) for f in fs))
+        vorher = stand()
+        text = scan.pruefe_stapel(self.cfg, zeit)
+        self.assertEqual(stand(), vorher)
+        zeilen = text.splitlines()[1:]
+        self.assertEqual([z.split()[-1] for z in zeilen], ["da", "leer", "da", "fraglich"])
+        for z in zeilen:
+            self.assertRegex(z, r"^\s*\d+(\s+-?[\d.]+){8}\s+(da|leer)\s+(da|leer|fraglich)$")
+        self.assertNotIn("Wort ", text)
+        self.assertIn("gibt es im Archiv nicht", scan.pruefe_stapel(self.cfg, "2020-01-01T00-00-00"))
+
+
 class Umlegen(unittest.TestCase):
     """the person answers „Scan fertig“: the stack one document, the split again, another title (invented letters)"""
     setUp, tearDown, dienst, consume = NurFuerMich.setUp, NurFuerMich.tearDown, NurFuerMich.dienst, NurFuerMich.consume

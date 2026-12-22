@@ -104,8 +104,8 @@ class Auswertung:
 
     def faellig(self, now, seit_lauf):
         """the reason a run is due now, or "" """
-        if self.dienst is not None and self.dienst.umlegen:
-            return ""   # a stack is being put together or apart: doppelt.py would take its new documents for a second scan of the old ones
+        if self.dienst is not None and (self.dienst.umlegen or getattr(self.dienst, "ersetzen", None)):
+            return ""   # a stack is being put together, apart or split again: doppelt.py would take its new documents for a second scan of the old ones
         with self.lock:
             if self.erster and (now - self.letzter >= self.ruhe or now - self.erster >= self.spaetestens):
                 self.erster = self.letzter = 0.0
