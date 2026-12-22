@@ -2196,6 +2196,22 @@ class Umlegen(unittest.TestCase):
         self.assertIn("Das hat nicht geklappt", self.meldungen[-1][1])
         self.assertIn("wie sie waren", self.meldungen[-1][1])
 
+    def test_a_change_that_waits_a_day_gives_up_so_new_documents_are_evaluated_again(self):
+        dienst = self.gescannt(fuer="person", person="mama")
+        stapel = dienst.holen(dienst.eigene("mama")[0])
+        stapel.privat[0].pop("fertig")   # Paperless never gave her the first one
+        dienst.uebergabe[stapel.zeit] = stapel
+        dienst.privat_weiter = lambda st: None
+        self.wunsch(dienst, "zusammen", person="mama", titel="Antrag")
+        dienst.tick()
+        self.assertTrue(dienst.umlegen)
+        echt = dienst.now
+        dienst.now = lambda: echt() + scan.EIN_TAG + 60
+        dienst.tick()
+        self.assertEqual(dienst.umlegen, {})
+        self.assertIn("wie sie waren", self.meldungen[-1][1])
+        self.assertEqual(self.pl.papierkorb, [])
+
     def test_a_document_of_another_stack_is_never_trashed(self):
         dienst = self.gescannt()
         self.pl.docs[0]["custom_fields"] = [{"field": 2, "value": "2020-01-01T10-00-00"}]
