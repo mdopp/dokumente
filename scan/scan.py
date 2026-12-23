@@ -267,6 +267,7 @@ SPUR = 10           # so many pixels (at ZOLL) of its own within 4 mm are someth
 DEUTLICH = 100      # so many on the page are no speck: a signature has several hundred
 DURCH = 0.2         # from this correlation on, the mirrored other side is in the picture
 NACHBAR = 0.5       # … a page that is not the sheet's other side by the count, only scanned before or after it
+SCHATTEN = 0.25      # the lid's shadow along the sheet's edge is paler than this, and wider than any stroke
 SPIEGEL = 0.1       # so much better must it fit mirrored than as it is: two like forms in a row fit unmirrored
 
 
@@ -409,7 +410,7 @@ def vergleichen(seite, andere, dpi):
         return e, seite, seite
     mitte = float(np.median(b))
     grenze = max(MARKE, mitte + 6 * 1.48 * float(np.median(np.abs(b - mitte))))
-    rand = int(4 / 25.4 * ZOLL)
+    rand = int(5 / 25.4 * ZOLL)
     innen = np.zeros(b.shape, dtype=bool)
     innen[rand:-rand, rand:-rand] = True   # the sheet's edge and its shadow
     e.korr, e.zu, drueben = _lage(b, daneben)
@@ -419,13 +420,21 @@ def vergleichen(seite, andere, dpi):
         wo = (kern > 0.3) & innen
         e.blass = float(np.median(b[wo] / kern[wo])) if wo.sum() > 50 else 0.0
         nah = _filter(kern, ImageFilter.MaxFilter(7))   # blurred by the paper, and a hair beside
-        erklaert = grenze + min(0.6, 1.8 * e.blass) * nah
+        # ink bleeds: a pen's dot comes through far stronger than print does, exactly where it is
+        erklaert = np.maximum(grenze + min(0.6, 1.8 * e.blass) * nah, 0.55 * kern)
         # a punched hole or a staple is as dark on both sides, near the edge
         streif = innen.copy()
         s = int(15 / 25.4 * ZOLL)
         streif[s:-s, s:-s] = False
         erklaert = np.where(streif & (nah > 0.3), np.maximum(erklaert, 1.1 * nah), erklaert)
     eigen = (b > erklaert) & innen
+    if e.zu:
+        # the shadow where the sheet lies loose, in its corners: pale and even over more than 2 mm, which no stroke is
+        s = int(25 / 25.4 * ZOLL)
+        rahmen = innen.copy()
+        rahmen[s:-s, s:-s] = False
+        flach = _filter(_filter(b, ImageFilter.MinFilter(9)), ImageFilter.MaxFilter(9))
+        eigen &= ~(rahmen & (b < SCHATTEN) & (b - flach < 0.8 * MARKE))
     eigen[:, eigen.mean(axis=0) > 0.5] = False   # a streak down the whole page: dust on the sensor
     e.marken, e.eigen = int(((b > grenze) & innen).sum()), int(eigen.sum())
     n = int(4 / 25.4 * ZOLL)

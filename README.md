@@ -203,7 +203,8 @@ explains, paler and blurred, does not count. Left over at least a digit's
 worth within 4 mm: the side has marks of its own and stays, whatever the
 model says; nothing left over: it is blank, however many words an OCR reads
 in it. A side kept for a few marks beside a show-through is named in the
-message. Left alone: the sheet's edge (4 mm), a streak down the whole page,
+message. Left alone: the sheet's edge (5 mm), the shadow along it where the sheet lies
+loose (pale, and wider than any stroke), a pen's ink bled through, a streak down the whole page,
 punched holes, and a page with too much dark for print (a photo). A kept
 page is filed with white paper, its marks as strong as they were, pale ones
 too; what shines through is removed only for the OCR. `roh/` keeps the raw

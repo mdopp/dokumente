@@ -1903,6 +1903,32 @@ class Rueckseiten(unittest.TestCase):
             self.assertGreaterEqual(e.korr, scan.DURCH, (kw, e))
         self.assertGreater(scan.helligkeit(lesbar), 0.999, "nothing left for the OCR to read")
 
+    def test_the_shadow_in_the_corners_and_ink_bled_through_are_no_marks(self):
+        """the box, 2026-12-22: six bright backs kept, for a pale shadow in the lower corners and a pen's dots"""
+        import numpy as np
+
+        def back(male=None):
+            b = gescannt(papierseite(male), vorne, stark=0.14)
+            a = np.frombuffer(b.data, dtype=np.uint8).reshape(b.h, b.w).astype(np.float32)
+            y, x = np.mgrid[0:b.h, 0:b.w]
+            for ecke in (0, b.w):   # 0.17 dark at the edge, gone after 2 cm
+                a *= 1 - 0.17 * np.clip(1 - np.hypot(np.maximum(0, b.h - 60 - y) / 160, np.maximum(0, np.abs(x - ecke) - 60) / 160), 0, 1)
+            for u, v in ((400, 500), (900, 1210), (1200, 1900)):   # where the pen stood on the front, mirrored
+                a[v:v + 6, b.w - u - 6:b.w - u] = 0.68 * 255
+            return scan.Bild(b.w, b.h, 1, np.clip(a, 0, 255).astype(np.uint8).tobytes())
+
+        def front(d):
+            brief_malen(1)(d)
+            for u, v in ((400, 500), (900, 1210), (1200, 1900)):
+                d.rectangle((u - 3, v - 3, u + 8, v + 8), fill=10)
+        vorne = papierseite(front)
+        e = self.befund(back(), gescannt(vorne))[0]
+        self.assertTrue(e.leer, e)
+        for name, male in {"Seitenzahl in der Ecke": lambda d: d.text((1560, 2210), "2", fill=30, font=schrift(28)),
+                           "Bleistift in der Ecke": lambda d: d.text((1500, 2180), "ok", fill=165, font=schrift(40))}.items():
+            e = self.befund(back(male), gescannt(vorne))[0]
+            self.assertFalse(e.leer, (name, e))
+
     def test_any_mark_of_its_own_keeps_the_side(self):
         marken = {"Unterschrift": unterschrift(), "Bleistift": unterschrift(190),
                   "Stempel": lambda d: (d.ellipse((1000, 1300, 1280, 1580), outline=120, width=6), d.text((1040, 1420), "BEZAHLT", fill=120, font=schrift(40))),
